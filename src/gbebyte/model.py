@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -13,9 +14,11 @@ from gbebyte.embedding import CausalConvSwiGLUBlock, FaByteEmbedding, FlatByteEm
 from gbebyte.patching import (
     DeterministicKpoliPatcher,
     LearnedHNetKpoliPatcher,
+    LightweightGatedPooler,
     NaiveSpacePatcher,
     PatchCrossAttentionPooler,
     PatchCrossAttentionUnpooler,
+    PositionModulatedDechunk,
     dechunk_patches,
     pool_and_shift_patches,
 )
@@ -30,7 +33,7 @@ VALID_ARCH_TYPES = (
     "fabyte_learned",
 )
 
-VALID_POOLING_MODES = ("mean", "cross_attn")
+VALID_POOLING_MODES = ("mean", "gated", "cross_attn")
 
 
 @dataclass
@@ -53,6 +56,7 @@ class GbeByteConfig:
     pooling_mode: str = "mean"
     unpool_k: int = 4
     max_intra_pos: int = 32
+    grad_checkpoint: bool = False
     use_conv: bool = True
     tie_weights: bool = True
 
@@ -115,24 +119,36 @@ class GbeByteSLM(nn.Module):
 
             self.bos_patch = nn.Parameter(torch.zeros(1, 1, d))
             nn.init.normal_(self.bos_patch, mean=0.0, std=0.02)
-            if config.pooling_mode == "cross_attn":
-                self.patch_pooler: PatchCrossAttentionPooler | None = PatchCrossAttentionPooler(
+            self.gated_pooler: LightweightGatedPooler | None = None
+            self.gated_dechunk: PositionModulatedDechunk | None = None
+            self.patch_pooler: PatchCrossAttentionPooler | None = None
+            self.patch_unpooler: PatchCrossAttentionUnpooler | None = None
+            self.dec_proj: nn.Linear | None = None
+            if config.pooling_mode == "gated":
+                self.gated_pooler = LightweightGatedPooler(
+                    d,
+                    config.n_heads,
+                    max_intra_pos=config.max_intra_pos,
+                )
+                self.gated_dechunk = PositionModulatedDechunk(
+                    d,
+                    max_intra_pos=config.max_intra_pos,
+                )
+            elif config.pooling_mode == "cross_attn":
+                self.patch_pooler = PatchCrossAttentionPooler(
                     d,
                     config.n_heads,
                     max_intra_pos=config.max_intra_pos,
                     dropout=config.dropout,
                 )
-                self.patch_unpooler: PatchCrossAttentionUnpooler | None = PatchCrossAttentionUnpooler(
+                self.patch_unpooler = PatchCrossAttentionUnpooler(
                     d,
                     config.n_heads,
                     unpool_k=config.unpool_k,
                     max_intra_pos=config.max_intra_pos,
                     dropout=config.dropout,
                 )
-                self.dec_proj: nn.Linear | None = None
             else:
-                self.patch_pooler = None
-                self.patch_unpooler = None
                 self.dec_proj = nn.Linear(d, d, bias=False)
             self.local_decoder = nn.ModuleList(
                 [
@@ -156,6 +172,7 @@ class GbeByteSLM(nn.Module):
             d_ff=config.d_ff,
             dropout=config.dropout,
             max_seq_len=config.max_seq_len,
+            grad_checkpoint=config.grad_checkpoint,
         )
 
         if not config.tie_weights:
@@ -199,7 +216,11 @@ class GbeByteSLM(nn.Module):
             h = blk(h)
 
         start_mask, ste_scale, ratio_loss, comp_ratio = self.patcher(input_ids, h)
-        if self.patch_pooler is not None and self.patch_unpooler is not None:
+        if self.gated_pooler is not None and self.gated_dechunk is not None:
+            latent_in, patch_id, mask_bool, intra_pos = self.gated_pooler(h, start_mask, self.bos_patch)
+            latent_out = self.backbone(latent_in)
+            h_dec = h + self.gated_dechunk(latent_out, patch_id, intra_pos, ste_scale=ste_scale)
+        elif self.patch_pooler is not None and self.patch_unpooler is not None:
             latent_in, patch_id, mask_bool, intra_pos = self.patch_pooler(h, start_mask, self.bos_patch)
             latent_out = self.backbone(latent_in)
             unpooled = self.patch_unpooler(h, latent_out, patch_id, intra_pos, ste_scale=ste_scale)
@@ -279,6 +300,49 @@ class GbeByteSLM(nn.Module):
             self.train()
         return out
 
+    def save_checkpoint(
+        self,
+        path: str | Path,
+        dtype: torch.dtype = torch.float16,
+        metadata: dict[str, Any] | None = None,
+    ) -> Path:
+        """Exporte un checkpoint portable (FP16 par defaut) avec config et metadonnees."""
+        out_path = Path(path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        state = {
+            k: (v.detach().cpu().to(dtype) if v.is_floating_point() else v.detach().cpu())
+            for k, v in self.state_dict().items()
+        }
+        payload = {
+            "version": "0.5.0",
+            "config": asdict(self.config),
+            "state_dict": state,
+            "dtype": str(dtype).replace("torch.", ""),
+            "param_counts": self.count_parameters(),
+            "metadata": metadata or {},
+        }
+        torch.save(payload, out_path)
+        return out_path
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        path: str | Path,
+        map_location: str | torch.device = "cpu",
+    ) -> tuple["GbeByteSLM", dict[str, Any]]:
+        """Recharge un modele GbeByteSLM depuis un fichier .pt exporte."""
+        payload = torch.load(Path(path), map_location="cpu", weights_only=False)
+        cfg = GbeByteConfig(**dict(payload["config"]))
+        model = cls(cfg)
+        state = {
+            k: (v.float() if v.is_floating_point() else v)
+            for k, v in payload["state_dict"].items()
+        }
+        model.load_state_dict(state, strict=True)
+        model.to(map_location)
+        model.eval()
+        return model, payload
+
 
 def build_ablation_config(
     arch_type: str,
@@ -292,6 +356,7 @@ def build_ablation_config(
     boundary_dropout: float = 0.15,
     pooling_mode: str = "mean",
     unpool_k: int = 4,
+    grad_checkpoint: bool = False,
     iso_params: bool = True,
 ) -> GbeByteConfig:
     """Construit une configuration iso-parametres (Option A) pour chaque variante."""
@@ -322,4 +387,5 @@ def build_ablation_config(
         boundary_dropout=boundary_dropout,
         pooling_mode=pooling_mode,
         unpool_k=unpool_k,
+        grad_checkpoint=grad_checkpoint,
     )

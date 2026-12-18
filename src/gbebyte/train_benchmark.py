@@ -197,6 +197,8 @@ def _train_single_model(
     extra_test_loaders: dict[str, tuple[DataLoader, float]] | None = None,
     gen_prompts: list[tuple[str, str]] | None = None,
     noise_fn: Callable[[str, float, int], str] = inject_french_typo_noise,
+    save_checkpoint_path: Path | None = None,
+    checkpoint_meta: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
     model = GbeByteSLM(cfg).to(device)
     params = model.count_parameters()
@@ -354,6 +356,10 @@ def _train_single_model(
             "throughput_bytes_per_s": round(test_m["throughput_bytes_per_s"], 1),
         }
     )
+    if save_checkpoint_path is not None:
+        ckpt_meta = dict(checkpoint_meta or {})
+        ckpt_meta["summary"] = dict(summary)
+        model.save_checkpoint(save_checkpoint_path, dtype=torch.float16, metadata=ckpt_meta)
     return summary, curves, gen_text.replace("\n", " ")[:360]
 
 
@@ -591,6 +597,14 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         bytes_per_token = float(bpe_bundles["default"]["bpt_train"])
         run_plan = [(m_name, a_type, "default" if a_type == "bpe" else None) for m_name, a_type in MODEL_SPECS]
 
+    selected_raw = [m.strip() for m in str(args.models).split(",") if m.strip()]
+    use_filter = len(selected_raw) > 0 and selected_raw != ["all"] and "all" not in selected_raw
+    if use_filter:
+        selected_set = set(selected_raw)
+        run_plan = [item for item in run_plan if item[0] in selected_set]
+        if not run_plan:
+            raise ValueError(f"Aucun modele valide trouve dans --models='{args.models}'")
+
     results: list[dict[str, Any]] = []
     all_curves: list[dict[str, Any]] = []
     generations: dict[str, str] = {}
@@ -598,9 +612,15 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     t_all = time.perf_counter()
     tm_bundle_key = "trilingual" if is_trilingual else "default"
     tm_model_name = "M0_BPE_Tri_TimeMatched" if is_trilingual else "M0_BPE_TimeMatched"
-    tm_ref_steps = 8
+    tm_b = bpe_bundles[tm_bundle_key]
+    tm_ref_steps = max(
+        8,
+        int(round(max_bytes_seen / max(1.0, grad_accum * batch_size * int(tm_b["bpe_seq"]) * float(tm_b["bpt_train"])))),
+    )
     tm_ref_seconds = 1.0
     m3a_seconds = 1.0
+    save_ckpt_model = str(args.save_checkpoint_model).strip()
+    ckpt_out_path = Path(args.checkpoint_path) if str(args.checkpoint_path).strip() else None
 
     for model_name, arch_type, bundle_key in run_plan:
         _set_seed(args.seed)
@@ -639,8 +659,10 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             boundary_dropout=args.boundary_dropout,
             pooling_mode=args.pooling_mode,
             unpool_k=args.unpool_k,
+            grad_checkpoint=bool(args.grad_checkpoint),
             iso_params=iso_params,
         )
+        should_save_ckpt = ckpt_out_path is not None and (save_ckpt_model == model_name)
         summary, curves, gen_sample = _train_single_model(
             model_name=model_name,
             arch_type=arch_type,
@@ -659,6 +681,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             extra_test_loaders=ex_tests,
             gen_prompts=gen_prompts,
             noise_fn=noise_fn,
+            save_checkpoint_path=ckpt_out_path if should_save_ckpt else None,
+            checkpoint_meta={"task": task, "source": corpus_stats.get("source"), "seed": args.seed},
         )
         if bundle_key == tm_bundle_key:
             tm_ref_seconds = float(summary["train_seconds"])
@@ -687,6 +711,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 boundary_dropout=args.boundary_dropout,
                 pooling_mode=args.pooling_mode,
                 unpool_k=args.unpool_k,
+                grad_checkpoint=bool(args.grad_checkpoint),
                 iso_params=iso_params,
             )
             est_steps = max(tm_ref_steps, int(round(tm_ref_steps * (m3a_seconds / max(tm_ref_seconds, 0.05)) * 1.25)))
@@ -717,7 +742,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     total_seconds = round(time.perf_counter() - t_all, 2)
     meta = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "version": "0.4.0",
+        "version": "0.5.0",
         "task": task,
         "device": str(device),
         "gpu_name": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
@@ -727,6 +752,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "bpe_fertility": bpe_fertility_meta,
         "d_model": d_model,
         "n_layers": n_layers,
+        "n_heads": args.n_heads,
+        "d_ff": d_ff,
+        "bpe_vocab": vocab_size,
         "seq_len": seq_len,
         "batch_size": batch_size,
         "grad_accum": grad_accum,
@@ -735,6 +763,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "unpool_k": args.unpool_k,
         "local_window_size": args.local_window,
         "boundary_dropout": args.boundary_dropout,
+        "grad_checkpoint": bool(args.grad_checkpoint),
+        "models_selected": [r["model"] for r in results],
+        "checkpoint_path": str(ckpt_out_path) if ckpt_out_path is not None and ckpt_out_path.exists() else "",
         "time_match_bpe": time_match_bpe,
         "max_bytes_seen_target": max_bytes_seen,
         "total_seconds": total_seconds,
@@ -755,11 +786,11 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
     title_tag = "Trilingue Africain FR/YO/FON" if is_trilingual else "Francais sans tokeniseur"
     lines = [
-        f"# Rapport d'ablation GbeByte v0.4 ({title_tag} - pooling={args.pooling_mode})",
+        f"# Rapport d'ablation GbeByte v0.5 ({title_tag} - pooling={args.pooling_mode}, d={d_model}, L={n_layers})",
         "",
         f"- Date : {meta['timestamp']} | Device : {meta['gpu_name']} | Duree : {total_seconds} s",
         f"- Corpus : {corpus_stats.get('source')} (Train: {corpus_stats.get('train_bytes')} octets, Val: {corpus_stats.get('val_bytes')}, Test: {corpus_stats.get('test_bytes')})",
-        f"- Configuration : seq_len={seq_len}, batch={batch_size}x{grad_accum}, iso_params={iso_params}, pooling={args.pooling_mode}, unpool_k={args.unpool_k}, window={args.local_window}, boundary_dropout={args.boundary_dropout}",
+        f"- Configuration : seq_len={seq_len}, batch={batch_size}x{grad_accum}, iso_params={iso_params}, pooling={args.pooling_mode}, unpool_k={args.unpool_k}, window={args.local_window}, boundary_dropout={args.boundary_dropout}, grad_checkpoint={bool(args.grad_checkpoint)}",
         f"- Fertilite BPE : {json.dumps(bpe_fertility_meta)}",
         "",
     ]
@@ -808,7 +839,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Benchmark ablation GbeByte v0.4 (FR & Trilingue Africain)")
+    p = argparse.ArgumentParser(description="Benchmark ablation GbeByte v0.5 (14M -> 50M, FR & Trilingue)")
     p.add_argument("--task", type=str, default="french", choices=["french", "african_trilingual"])
     p.add_argument("--quick", action="store_true", help="Mode rapide CPU sur corpus synthetique")
     p.add_argument("--wiki-only", action="store_true", help="Desactive FineWeb-2 et utilise uniquement Wikipedia FR")
@@ -828,10 +859,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--grad-accum", type=int, default=2)
     p.add_argument("--bpe-vocab", type=int, default=8192)
-    p.add_argument("--pooling-mode", type=str, default="mean", choices=["cross_attn", "mean"])
+    p.add_argument("--pooling-mode", type=str, default="mean", choices=["mean", "gated", "cross_attn"])
     p.add_argument("--unpool-k", type=int, default=4)
     p.add_argument("--local-window", type=int, default=32)
     p.add_argument("--boundary-dropout", type=float, default=0.15)
+    p.add_argument("--grad-checkpoint", action="store_true", help="Active gradient checkpointing sur le tronc Transformer")
+    p.add_argument("--models", type=str, default="all", help="Liste separee par virgules ou 'all'")
+    p.add_argument("--save-checkpoint-model", type=str, default="", help="Nom du modele dont exporter le .pt FP16")
+    p.add_argument("--checkpoint-path", type=str, default="", help="Chemin du fichier checkpoint .pt a sauvegarder")
     p.add_argument("--iso-params", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--time-match-bpe", action="store_true", help="Ajoute un run M0_BPE a temps GPU egal a M3A")
     p.add_argument("--lr", type=float, default=4e-4)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 class RMSNorm(nn.Module):
@@ -226,8 +227,10 @@ class CausalTransformerBackbone(nn.Module):
         d_ff: int,
         dropout: float = 0.0,
         max_seq_len: int = 2048,
+        grad_checkpoint: bool = False,
     ) -> None:
         super().__init__()
+        self.grad_checkpoint = bool(grad_checkpoint)
         self.blocks = nn.ModuleList(
             [
                 TransformerBlock(d_model, n_heads, d_ff, dropout=dropout, max_seq_len=max_seq_len)
@@ -238,5 +241,8 @@ class CausalTransformerBackbone(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         for block in self.blocks:
-            x = block(x)
+            if self.grad_checkpoint and self.training:
+                x = checkpoint(block, x, use_reentrant=False)
+            else:
+                x = block(x)
         return self.norm_out(x)

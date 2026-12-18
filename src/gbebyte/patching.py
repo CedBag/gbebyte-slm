@@ -4,6 +4,8 @@ Contient :
 - pool_and_shift_patches : agregation par moyenne + decalage causal strict P_{m-1}
 - dechunk_patches : re-expansion O(L) avec support Straight-Through Estimator (STE)
 - compute_intra_patch_positions : indices causaux intra-patch pour Cross-Attention BLT
+- LightweightGatedPooler : agregation ponderee par groupe O(L) avec residu mean-pooling
+- PositionModulatedDechunk : modulation FiLM causale par position intra-patch O(L)
 - PatchCrossAttentionPooler : pooling multi-tetes O(L) intra-patch (encodeur octets -> patches)
 - PatchCrossAttentionUnpooler : unpooling causal O(L * K_p) multi-patches (decodeur patches -> octets)
 - NaiveSpacePatcher (baseline M2) : coupure sur espace sans garde-fou UTF-8
@@ -102,6 +104,118 @@ def compute_intra_patch_positions(mask_bool: torch.Tensor, max_intra_pos: int = 
     return (positions - start_pos_per_byte).clamp(0, max(1, int(max_intra_pos)) - 1)
 
 
+def _segmented_softmax_by_patch(
+    scores: torch.Tensor, patch_id: torch.Tensor, m_max: int
+) -> torch.Tensor:
+    """Softmax numeriquement stable (float32) groupee par patch avec max detache."""
+    bsz, _, n_groups = scores.shape
+    idx_g = patch_id.unsqueeze(-1).expand(-1, -1, n_groups)
+    max_s = torch.full((bsz, m_max, n_groups), -1e9, device=scores.device, dtype=torch.float32)
+    max_s.scatter_reduce_(1, idx_g, scores.detach(), reduce="amax", include_self=True)
+    exp_s = torch.exp(scores - torch.gather(max_s, 1, idx_g))
+    sum_exp = torch.zeros((bsz, m_max, n_groups), device=scores.device, dtype=torch.float32)
+    sum_exp.scatter_add_(1, idx_g, exp_s)
+    return exp_s / torch.gather(sum_exp, 1, idx_g).clamp(min=1e-9)
+
+
+def _compute_mean_patches(
+    h_local: torch.Tensor, start_mask: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    bsz, seq_len, d_model = h_local.shape
+    mask_bool = start_mask.to(torch.bool).clone()
+    mask_bool[:, 0] = True
+    patch_id = torch.cumsum(mask_bool.to(torch.long), dim=1) - 1
+    m_max = int(patch_id.max().item()) + 1
+    idx_d = patch_id.unsqueeze(-1).expand(-1, -1, d_model)
+    sums = torch.zeros(bsz, m_max, d_model, device=h_local.device, dtype=h_local.dtype)
+    sums.scatter_add_(1, idx_d, h_local)
+    counts = torch.zeros(bsz, m_max, 1, device=h_local.device, dtype=h_local.dtype)
+    ones = torch.ones(bsz, seq_len, 1, device=h_local.device, dtype=h_local.dtype)
+    counts.scatter_add_(1, patch_id.unsqueeze(-1), ones)
+    return sums / counts.clamp(min=1.0), patch_id, mask_bool, m_max
+
+
+def _shift_patches_causal(patches: torch.Tensor, bos_patch: torch.Tensor) -> torch.Tensor:
+    bsz, m_max, d_model = patches.shape
+    bos = bos_patch.view(1, 1, d_model).to(device=patches.device, dtype=patches.dtype).expand(bsz, 1, d_model)
+    if m_max > 1:
+        return torch.cat([bos, patches[:, :-1, :]], dim=1)
+    return bos
+
+
+class LightweightGatedPooler(nn.Module):
+    """Agregation legere par groupes O(L) conservant la stabilite du mean-pooling (~10k params)."""
+
+    def __init__(self, d_model: int, n_groups: int, max_intra_pos: int = 32) -> None:
+        super().__init__()
+        if d_model % n_groups != 0:
+            raise ValueError(f"d_model ({d_model}) doit etre divisible par n_groups ({n_groups})")
+        if max_intra_pos < 1:
+            raise ValueError(f"max_intra_pos doit etre >= 1, recu {max_intra_pos}")
+        self.d_model = int(d_model)
+        self.n_groups = int(n_groups)
+        self.group_dim = d_model // n_groups
+        self.max_intra_pos = int(max_intra_pos)
+
+        self.norm = RMSNorm(d_model)
+        self.gate_proj = nn.Linear(d_model, self.n_groups, bias=False)
+        nn.init.normal_(self.gate_proj.weight, mean=0.0, std=0.02)
+        self.intra_pos_bias = nn.Embedding(self.max_intra_pos, self.n_groups)
+        nn.init.zeros_(self.intra_pos_bias.weight)
+        self.mix_scale = nn.Parameter(torch.full((1, 1, d_model), 0.1))
+
+    def forward(
+        self, h_local: torch.Tensor, start_mask: torch.Tensor, bos_patch: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        bsz, seq_len, d_model = h_local.shape
+        mean_patches, patch_id, mask_bool, m_max = _compute_mean_patches(h_local, start_mask)
+        intra_pos = compute_intra_patch_positions(mask_bool, self.max_intra_pos)
+
+        scores = self.gate_proj(self.norm(h_local)).float() + self.intra_pos_bias(intra_pos).float()
+        attn_w = _segmented_softmax_by_patch(scores, patch_id, m_max).to(h_local.dtype)
+
+        grouped_h = h_local.view(bsz, seq_len, self.n_groups, self.group_dim)
+        weighted = (grouped_h * attn_w.unsqueeze(-1)).reshape(bsz, seq_len, d_model)
+        idx_d = patch_id.unsqueeze(-1).expand(-1, -1, d_model)
+        gated_patches = torch.zeros(bsz, m_max, d_model, device=h_local.device, dtype=h_local.dtype)
+        gated_patches.scatter_add_(1, idx_d, weighted)
+
+        patches = mean_patches + self.mix_scale.to(h_local.dtype) * (gated_patches - mean_patches)
+        latent_in = _shift_patches_causal(patches, bos_patch)
+        return latent_in, patch_id, mask_bool, intra_pos
+
+
+class PositionModulatedDechunk(nn.Module):
+    """Dechunking O(L) a autoroute lineaire + modulation FiLM par position intra-patch."""
+
+    def __init__(self, d_model: int, max_intra_pos: int = 32) -> None:
+        super().__init__()
+        if max_intra_pos < 1:
+            raise ValueError(f"max_intra_pos doit etre >= 1, recu {max_intra_pos}")
+        self.d_model = int(d_model)
+        self.max_intra_pos = int(max_intra_pos)
+        self.dec_proj = nn.Linear(d_model, d_model, bias=False)
+        self.pos_scale = nn.Embedding(self.max_intra_pos, d_model)
+        self.pos_shift = nn.Embedding(self.max_intra_pos, d_model)
+        nn.init.zeros_(self.pos_scale.weight)
+        nn.init.zeros_(self.pos_shift.weight)
+
+    def forward(
+        self,
+        latent_out: torch.Tensor,
+        patch_id: torch.Tensor,
+        intra_pos: torch.Tensor,
+        ste_scale: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        dechunked = dechunk_patches(latent_out, patch_id, ste_scale=ste_scale)
+        base = self.dec_proj(dechunked)
+        scale = 1.0 + self.pos_scale(intra_pos).to(base.dtype)
+        shift = self.pos_shift(intra_pos).to(base.dtype)
+        if ste_scale is not None:
+            shift = shift * ste_scale.to(base.dtype).unsqueeze(-1)
+        return base * scale + shift
+
+
 class PatchCrossAttentionPooler(nn.Module):
     """Agregation causale Bytes -> Patches par Cross-Attention multi-tetes O(L * d).
 
@@ -143,20 +257,8 @@ class PatchCrossAttentionPooler(nn.Module):
         self, h_local: torch.Tensor, start_mask: torch.Tensor, bos_patch: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz, seq_len, d_model = h_local.shape
-        mask_bool = start_mask.to(torch.bool).clone()
-        mask_bool[:, 0] = True
-
-        patch_id = torch.cumsum(mask_bool.to(torch.long), dim=1) - 1
-        m_max = int(patch_id.max().item()) + 1
+        mean_patches, patch_id, mask_bool, m_max = _compute_mean_patches(h_local, start_mask)
         intra_pos = compute_intra_patch_positions(mask_bool, self.max_intra_pos)
-
-        idx_d = patch_id.unsqueeze(-1).expand(-1, -1, d_model)
-        sums = torch.zeros(bsz, m_max, d_model, device=h_local.device, dtype=h_local.dtype)
-        sums.scatter_add_(1, idx_d, h_local)
-        counts = torch.zeros(bsz, m_max, 1, device=h_local.device, dtype=h_local.dtype)
-        ones = torch.ones(bsz, seq_len, 1, device=h_local.device, dtype=h_local.dtype)
-        counts.scatter_add_(1, patch_id.unsqueeze(-1), ones)
-        mean_patches = sums / counts.clamp(min=1.0)
 
         q_patch = self.w_q(self.norm_q(mean_patches)).view(bsz, m_max, self.n_heads, self.head_dim)
         h_pos = self.norm_kv(h_local) + self.intra_pos_emb(intra_pos).to(h_local.dtype)
@@ -167,26 +269,15 @@ class PatchCrossAttentionPooler(nn.Module):
         idx_hd = patch_id.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, self.n_heads, self.head_dim)
         q_byte = torch.gather(q_patch, 1, idx_hd)
         scores = (q_byte * k_byte).sum(dim=-1).float() * self.scale
-
-        idx_h = patch_id.unsqueeze(-1).expand(-1, -1, self.n_heads)
-        max_s = torch.full((bsz, m_max, self.n_heads), -1e9, device=h_local.device, dtype=torch.float32)
-        max_s.scatter_reduce_(1, idx_h, scores.detach(), reduce="amax", include_self=True)
-        max_s_byte = torch.gather(max_s, 1, idx_h)
-        exp_s = torch.exp(scores - max_s_byte)
-        sum_exp = torch.zeros((bsz, m_max, self.n_heads), device=h_local.device, dtype=torch.float32)
-        sum_exp.scatter_add_(1, idx_h, exp_s)
-        attn_w = (exp_s / torch.gather(sum_exp, 1, idx_h).clamp(min=1e-9)).to(v_byte.dtype)
+        attn_w = _segmented_softmax_by_patch(scores, patch_id, m_max).to(v_byte.dtype)
 
         weighted_v = (v_byte * attn_w.unsqueeze(-1)).reshape(bsz, seq_len, d_model)
+        idx_d = patch_id.unsqueeze(-1).expand(-1, -1, d_model)
         pooled = torch.zeros((bsz, m_max, d_model), device=h_local.device, dtype=v_byte.dtype)
         pooled.scatter_add_(1, idx_d, weighted_v)
         patches = mean_patches + self.resid_drop(self.w_o(pooled))
 
-        bos = bos_patch.view(1, 1, d_model).to(device=patches.device, dtype=patches.dtype).expand(bsz, 1, d_model)
-        if m_max > 1:
-            latent_in = torch.cat([bos, patches[:, :-1, :]], dim=1)
-        else:
-            latent_in = bos
+        latent_in = _shift_patches_causal(patches, bos_patch)
         return latent_in, patch_id, mask_bool, intra_pos
 
 

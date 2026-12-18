@@ -127,20 +127,21 @@ Exécution complète en **`666,81 s` (`11 min 07 s`)** sur **Tesla T4**, `80,1 M
 ## Démarrage rapide (local CPU & Kaggle T4)
 
 ```bash
-# Tests unitaires (isomorphisme UTF-8/Fa, garde-fou tons combinants, causalite autograd, metriques BPB)
+# Tests unitaires (isomorphisme UTF-8/Fa, garde-fou tons combinants, causalite gated/50M, checkpoint FP16)
 pytest tests/ -v
 
-# Smoke test local Phase 2B v0.4 (Fongbe + Yoruba + Francais hors-ligne, 7 runs dont M0_BPE_FR_Transfer et TimeMatched)
-python -m gbebyte.train_benchmark --quick --task african_trilingual --time-match-bpe --device cpu --out-dir results_quick_african
+# Smoke test local v0.5 (LightweightGatedPooler + PositionModulatedDechunk + export .pt + inference CLI)
+python -m gbebyte.train_benchmark --quick --task african_trilingual --pooling-mode gated --grad-checkpoint --models M0_BPE_FR_Transfer,M0_BPE_Trilingual,M2_Byte_Patch_Flat,M3A_FaByte_Det --save-checkpoint-model M3A_FaByte_Det --checkpoint-path quick_m3a.pt --device cpu --out-dir results_quick_v5
+python -m gbebyte.infer --checkpoint quick_m3a.pt --prompt "Nǔkplɔ́nmɛ ɖò Benɛɛto" --max-new-bytes 80 --device cpu
 
-# Protocole Phase 2B v0.4 sur GPU Kaggle Tesla T4 (datasets officiels fineweb-2 + wikipedia + masakhanews, pooling=mean v0.2)
-python -m gbebyte.train_benchmark --task african_trilingual --target-fr-mb 24 --target-yo-mb 24 --target-fon-mb 12 --max-bytes-seen 48000000 --seq-len 1024 --batch-size 8 --grad-accum 2 --pooling-mode mean --local-window 32 --boundary-dropout 0.15 --time-match-bpe --device cuda --out-dir results_gbebyte_v4_african --zip-path results_gbebyte_v4_african.zip
+# Passage a l'echelle 50M sur GPU Kaggle Tesla T4 (~49,5M params, gradient checkpointing, checkpoint FP16 ~95 Mo)
+python -m gbebyte.train_benchmark --task african_trilingual --target-fr-mb 32 --target-yo-mb 32 --target-fon-mb 12 --max-bytes-seen 64000000 --d-model 640 --n-layers 8 --n-heads 10 --d-ff 1792 --seq-len 1024 --batch-size 4 --grad-accum 4 --bpe-vocab 16384 --pooling-mode gated --local-window 32 --boundary-dropout 0.15 --grad-checkpoint --lr 3e-4 --models M0_BPE_FR_Transfer,M0_BPE_Trilingual,M2_Byte_Patch_Flat,M3A_FaByte_Det --save-checkpoint-model M3A_FaByte_Det --checkpoint-path gbebyte_50m_m3a_fp16.pt --device cuda --out-dir results_gbebyte_v5_50m --zip-path results_gbebyte_v5_50m.zip
 ```
 
 ### Exécution sur Kaggle
 
-- **Phase 2B Africain (Fongbè + Yoruba + Français) :** importez `kaggle/gbebyte_african_trilingual_v4.ipynb` (`v0.4.0`, mode optimal `pooling=mean` + garde-fou tons combinants `0xCC`/`0xCD`, sources ouvertes `HuggingFaceFW/fineweb-2`, `wikimedia/wikipedia`, `masakhane/masakhanews`), activez **GPU T4 x1** et **Internet**, puis lancez *Run All*.
-- **Ablations Français antérieures :** `kaggle/gbebyte_french_ablation_v2.ipynb` (référence optimale 14M `mean`), `v3.ipynb` (`cross_attn`), ou `v1.ipynb`.
+- **Passage à l'échelle 50M (`v0.5.0`) :** importez `kaggle/gbebyte_50m_african_v5.ipynb` (`~49,5M` paramètres, `LightweightGatedPooler` + `PositionModulatedDechunk`, `--grad-checkpoint`, export `gbebyte_50m_m3a_fp16.pt` utilisable localement via `python -m gbebyte.infer`), activez **GPU T4 x1** et **Internet**, puis lancez *Run All*.
+- **Campagnes antérieures :** `kaggle/gbebyte_african_trilingual_v4.ipynb` (Phase 2B `14M` `mean`), `v2.ipynb` (Français `14M` optimal `mean`), `v3.ipynb` (`cross_attn`), `v1.ipynb`.
 - **Si vous basculez le dépôt en privé :** ajoutez un token GitHub en lecture seule sous le secret Kaggle **`GITHUB_TOKEN`** (*Add-ons -> Secrets*), le notebook le lira puis nettoiera aussitôt `.git/config`.
 
 ---

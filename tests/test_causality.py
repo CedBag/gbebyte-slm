@@ -20,10 +20,13 @@ from gbebyte.utf8_fa import BYTE_IS_CONTINUATION, BYTE_IS_NON_SPLITTABLE, text_t
     [
         ("byte_naive", "cross_attn"),
         ("byte_patch_flat", "mean"),
+        ("byte_patch_flat", "gated"),
         ("byte_patch_flat", "cross_attn"),
         ("fabyte_det", "mean"),
+        ("fabyte_det", "gated"),
         ("fabyte_det", "cross_attn"),
         ("fabyte_learned", "mean"),
+        ("fabyte_learned", "gated"),
         ("fabyte_learned", "cross_attn"),
     ],
 )
@@ -65,7 +68,7 @@ def test_strict_causal_autograd_zero_future_leakage(arch_type, pooling_mode):
 
 
 @pytest.mark.parametrize("arch_type", ["byte_patch_flat", "fabyte_det", "fabyte_learned"])
-@pytest.mark.parametrize("pooling_mode", ["mean", "cross_attn"])
+@pytest.mark.parametrize("pooling_mode", ["mean", "gated", "cross_attn"])
 def test_strict_discrete_invariance_to_future_bytes(arch_type, pooling_mode):
     """Modifier les octets > t_cut ne change aucun logit <= t_cut."""
     torch.manual_seed(1)
@@ -435,3 +438,140 @@ def test_causality_on_fongbe_and_yoruba_multibyte(arch_type):
         logits[0, query_t].sum().backward()
         assert e_in.grad is not None
         assert e_in.grad[0, query_t + 1 :].abs().max().item() == 0.0
+
+
+def test_gated_grad_checkpoint_zero_future_leakage():
+    """Verifie causalite stricte avec pooling='gated' et grad_checkpoint=True en mode train()."""
+    torch.manual_seed(43)
+    cfg = GbeByteConfig(
+        arch_type="fabyte_det",
+        vocab_size=256,
+        d_model=32,
+        n_layers=2,
+        n_heads=4,
+        d_ff=64,
+        max_seq_len=64,
+        max_patch_len=6,
+        pooling_mode="gated",
+        boundary_dropout=0.0,
+        grad_checkpoint=True,
+    )
+    model = GbeByteSLM(cfg)
+    model.train()
+    raw = text_to_bytes("Nǔkplɔ́nmɛ ɖò Benɛɛto mɛ ɔ!")[:24]
+    x = torch.tensor([raw], dtype=torch.long)
+    for query_t in [0, 6, 15, len(raw) - 2]:
+        e_in = model.embed_input_tokens(x).detach().requires_grad_(True)
+        logits, _ = model.forward_from_embeddings(x, e_in)
+        logits[0, query_t].sum().backward()
+        assert e_in.grad is not None
+        assert e_in.grad[0, query_t + 1 :].abs().max().item() == 0.0
+
+
+def test_gated_pooler_and_dechunk_receive_gradients():
+    """Verifie les gradients non nuls sur tous les parametres de LightweightGatedPooler et PositionModulatedDechunk."""
+    torch.manual_seed(51)
+    cfg = GbeByteConfig(
+        arch_type="fabyte_learned",
+        vocab_size=256,
+        d_model=32,
+        n_layers=2,
+        n_heads=4,
+        d_ff=64,
+        max_seq_len=64,
+        pooling_mode="gated",
+    )
+    model = GbeByteSLM(cfg)
+    raw = text_to_bytes("Nǔkplɔ́nmɛ ɖò Benɛɛto, Ìlera ní Yorùbá pè ní oògùn ọrọ̀.")
+    x = torch.tensor([raw[:-1]], dtype=torch.long)
+    y = torch.tensor([raw[1:]], dtype=torch.long)
+
+    logits, aux = model(x, return_aux=True)
+    ce = torch.nn.functional.cross_entropy(logits.reshape(-1, 256), y.reshape(-1))
+    loss = ce + 0.03 * aux["ratio_loss"]
+    loss.backward()
+
+    assert model.gated_pooler is not None
+    assert model.gated_dechunk is not None
+    assert model.byte_emb is not None
+
+    for param_name, param in (
+        ("gated_pooler.gate_proj", model.gated_pooler.gate_proj.weight),
+        ("gated_pooler.intra_pos_bias", model.gated_pooler.intra_pos_bias.weight),
+        ("gated_pooler.mix_scale", model.gated_pooler.mix_scale),
+        ("gated_dechunk.dec_proj", model.gated_dechunk.dec_proj.weight),
+        ("gated_dechunk.pos_scale", model.gated_dechunk.pos_scale.weight),
+        ("gated_dechunk.pos_shift", model.gated_dechunk.pos_shift.weight),
+        ("byte_emb.w_g", model.byte_emb.w_g.weight),
+        ("byte_emb.w_d", model.byte_emb.w_d.weight),
+        ("byte_emb.w_fa", model.byte_emb.w_fa.weight),
+        ("byte_emb.residual", model.byte_emb.residual.weight),
+        ("patcher.w_q", model.patcher.w_q.weight),
+        ("patcher.w_k", model.patcher.w_k.weight),
+        ("patcher.logit_scale", model.patcher.logit_scale),
+        ("patcher.logit_bias", model.patcher.logit_bias),
+    ):
+        assert param.grad is not None, f"Gradient manquant sur {param_name}"
+        assert torch.isfinite(param.grad).all(), f"Gradient non fini sur {param_name}"
+        assert param.grad.abs().sum().item() > 0.0, f"Gradient nul sur {param_name}"
+
+
+def test_50m_iso_parameter_alignment_and_checkpoint_roundtrip(tmp_path):
+    """Verifie l'echelle ~50M iso-parametres (vocab=16384) et la sauvegarde/chargement FP16."""
+    specs = ("bpe", "byte_naive", "byte_patch_flat", "fabyte_det", "fabyte_learned")
+    counts = {}
+    for arch in specs:
+        cfg = build_ablation_config(
+            arch_type=arch,
+            vocab_size=16384,
+            d_model=640,
+            n_layers=8,
+            n_heads=10,
+            d_ff=1792,
+            max_seq_len=2048,
+            local_window_size=32,
+            boundary_dropout=0.15,
+            pooling_mode="gated",
+            grad_checkpoint=True,
+            iso_params=True,
+        )
+        m = GbeByteSLM(cfg)
+        counts[arch] = m.count_parameters()
+
+    assert 48_000_000 <= counts["fabyte_det"]["total_params"] <= 52_000_000
+    totals = [c["total_params"] for c in counts.values()]
+    spread = (max(totals) - min(totals)) / float(min(totals))
+    assert spread < 0.05, f"Ecart 50M trop grand : {spread:.4f} ({counts})"
+    assert counts["fabyte_det"]["total_params"] < counts["byte_naive"]["total_params"]
+    assert counts["fabyte_det"]["total_params"] < counts["bpe"]["total_params"]
+    assert counts["fabyte_learned"]["total_params"] < counts["byte_naive"]["total_params"]
+    assert counts["fabyte_learned"]["total_params"] < counts["bpe"]["total_params"]
+    assert counts["fabyte_det"]["non_emb_params"] == counts["byte_patch_flat"]["non_emb_params"]
+    assert counts["fabyte_det"]["non_emb_params"] < counts["byte_naive"]["non_emb_params"]
+
+    torch.manual_seed(61)
+    small_cfg = GbeByteConfig(
+        arch_type="fabyte_det",
+        vocab_size=256,
+        d_model=32,
+        n_layers=2,
+        n_heads=4,
+        d_ff=64,
+        max_seq_len=64,
+        pooling_mode="gated",
+    )
+    m_orig = GbeByteSLM(small_cfg)
+    m_orig.eval()
+    ckpt_path = tmp_path / "test_gated_fp16.pt"
+    m_orig.save_checkpoint(ckpt_path, dtype=torch.float16, metadata={"tag": "unit"})
+
+    m_loaded, payload = GbeByteSLM.from_checkpoint(ckpt_path, map_location="cpu")
+    assert payload["dtype"] == "float16"
+    assert payload["metadata"]["tag"] == "unit"
+    assert m_loaded.config.pooling_mode == "gated"
+
+    x = torch.tensor([text_to_bytes("GbeByte Benɛɛto 2026")], dtype=torch.long)
+    with torch.no_grad():
+        logits_orig = m_orig(x)
+        logits_loaded = m_loaded(x)
+    assert torch.allclose(logits_orig, logits_loaded, atol=1e-2)
