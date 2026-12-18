@@ -14,6 +14,8 @@ from gbebyte.patching import (
     DeterministicKpoliPatcher,
     LearnedHNetKpoliPatcher,
     NaiveSpacePatcher,
+    PatchCrossAttentionPooler,
+    PatchCrossAttentionUnpooler,
     dechunk_patches,
     pool_and_shift_patches,
 )
@@ -27,6 +29,8 @@ VALID_ARCH_TYPES = (
     "fabyte_det",
     "fabyte_learned",
 )
+
+VALID_POOLING_MODES = ("mean", "cross_attn")
 
 
 @dataclass
@@ -46,12 +50,21 @@ class GbeByteConfig:
     target_ratio: float = 4.0
     local_window_size: int = 32
     boundary_dropout: float = 0.15
+    pooling_mode: str = "cross_attn"
+    unpool_k: int = 4
+    max_intra_pos: int = 32
     use_conv: bool = True
     tie_weights: bool = True
 
     def __post_init__(self) -> None:
         if self.arch_type not in VALID_ARCH_TYPES:
             raise ValueError(f"arch_type inconnu '{self.arch_type}'. Valides : {VALID_ARCH_TYPES}")
+        if self.pooling_mode not in VALID_POOLING_MODES:
+            raise ValueError(f"pooling_mode inconnu '{self.pooling_mode}'. Valides : {VALID_POOLING_MODES}")
+        if self.unpool_k < 1:
+            raise ValueError(f"unpool_k doit etre >= 1, recu {self.unpool_k}")
+        if self.max_intra_pos < 1:
+            raise ValueError(f"max_intra_pos doit etre >= 1, recu {self.max_intra_pos}")
         if self.arch_type != "bpe" and self.vocab_size != 256:
             self.vocab_size = 256
         if self.local_d_ff is None:
@@ -102,7 +115,25 @@ class GbeByteSLM(nn.Module):
 
             self.bos_patch = nn.Parameter(torch.zeros(1, 1, d))
             nn.init.normal_(self.bos_patch, mean=0.0, std=0.02)
-            self.dec_proj = nn.Linear(d, d, bias=False)
+            if config.pooling_mode == "cross_attn":
+                self.patch_pooler: PatchCrossAttentionPooler | None = PatchCrossAttentionPooler(
+                    d,
+                    config.n_heads,
+                    max_intra_pos=config.max_intra_pos,
+                    dropout=config.dropout,
+                )
+                self.patch_unpooler: PatchCrossAttentionUnpooler | None = PatchCrossAttentionUnpooler(
+                    d,
+                    config.n_heads,
+                    unpool_k=config.unpool_k,
+                    max_intra_pos=config.max_intra_pos,
+                    dropout=config.dropout,
+                )
+                self.dec_proj: nn.Linear | None = None
+            else:
+                self.patch_pooler = None
+                self.patch_unpooler = None
+                self.dec_proj = nn.Linear(d, d, bias=False)
             self.local_decoder = nn.ModuleList(
                 [
                     CausalConvSwiGLUBlock(d, kernel_size=4, dilation=1, d_ff=local_ff, dropout=config.dropout),
@@ -168,11 +199,18 @@ class GbeByteSLM(nn.Module):
             h = blk(h)
 
         start_mask, ste_scale, ratio_loss, comp_ratio = self.patcher(input_ids, h)
-        latent_in, patch_id, mask_bool = pool_and_shift_patches(h, start_mask, self.bos_patch)
-        latent_out = self.backbone(latent_in)
-        dechunked = dechunk_patches(latent_out, patch_id, ste_scale=ste_scale)
+        if self.patch_pooler is not None and self.patch_unpooler is not None:
+            latent_in, patch_id, mask_bool, intra_pos = self.patch_pooler(h, start_mask, self.bos_patch)
+            latent_out = self.backbone(latent_in)
+            unpooled = self.patch_unpooler(h, latent_out, patch_id, intra_pos, ste_scale=ste_scale)
+            h_dec = h + unpooled
+        else:
+            assert self.dec_proj is not None
+            latent_in, patch_id, mask_bool = pool_and_shift_patches(h, start_mask, self.bos_patch)
+            latent_out = self.backbone(latent_in)
+            dechunked = dechunk_patches(latent_out, patch_id, ste_scale=ste_scale)
+            h_dec = h + self.dec_proj(dechunked)
 
-        h_dec = h + self.dec_proj(dechunked)
         for blk in self.local_decoder:
             h_dec = blk(h_dec)
         h_dec = self.norm_final(h_dec)
@@ -252,6 +290,8 @@ def build_ablation_config(
     max_seq_len: int = 2048,
     local_window_size: int = 32,
     boundary_dropout: float = 0.15,
+    pooling_mode: str = "cross_attn",
+    unpool_k: int = 4,
     iso_params: bool = True,
 ) -> GbeByteConfig:
     """Construit une configuration iso-parametres (Option A) pour chaque variante."""
@@ -262,7 +302,10 @@ def build_ablation_config(
             eff_layers = int(n_layers) + 2
         elif arch_type in ("byte_patch_flat", "fabyte_det", "fabyte_learned"):
             # Option A : compense les blocs locaux sans depasser M0_BPE ni M1_Naive
-            local_ff = int(d_model)
+            if pooling_mode == "cross_attn":
+                local_ff = max(32, ((int(d_model * 5 // 12) + 15) // 32) * 32)
+            else:
+                local_ff = int(d_model)
 
     return GbeByteConfig(
         arch_type=arch_type,
@@ -277,4 +320,6 @@ def build_ablation_config(
         target_ratio=4.0,
         local_window_size=local_window_size,
         boundary_dropout=boundary_dropout,
+        pooling_mode=pooling_mode,
+        unpool_k=unpool_k,
     )

@@ -16,7 +16,7 @@ from gbebyte.utf8_fa import (
 )
 from gbebyte.model import GbeByteConfig, GbeByteSLM
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "__version__",

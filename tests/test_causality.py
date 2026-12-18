@@ -6,16 +6,28 @@ import pytest
 import torch
 
 from gbebyte.model import GbeByteConfig, GbeByteSLM, build_ablation_config
-from gbebyte.patching import DeterministicKpoliPatcher, LearnedHNetKpoliPatcher
+from gbebyte.patching import (
+    DeterministicKpoliPatcher,
+    LearnedHNetKpoliPatcher,
+    compute_intra_patch_positions,
+)
 from gbebyte.transformer import LocalWindowTransformerBlock
 from gbebyte.utf8_fa import BYTE_IS_CONTINUATION, text_to_bytes
 
 
 @pytest.mark.parametrize(
-    "arch_type",
-    ["byte_naive", "byte_patch_flat", "fabyte_det", "fabyte_learned"],
+    ("arch_type", "pooling_mode"),
+    [
+        ("byte_naive", "cross_attn"),
+        ("byte_patch_flat", "mean"),
+        ("byte_patch_flat", "cross_attn"),
+        ("fabyte_det", "mean"),
+        ("fabyte_det", "cross_attn"),
+        ("fabyte_learned", "mean"),
+        ("fabyte_learned", "cross_attn"),
+    ],
 )
-def test_strict_causal_autograd_zero_future_leakage(arch_type):
+def test_strict_causal_autograd_zero_future_leakage(arch_type, pooling_mode):
     """Verifie que d(logit_t)/d(e_in[t']) == 0 pour tout t' > t."""
     torch.manual_seed(0)
     cfg = GbeByteConfig(
@@ -28,6 +40,8 @@ def test_strict_causal_autograd_zero_future_leakage(arch_type):
         max_seq_len=64,
         max_patch_len=5,
         target_ratio=4.0,
+        pooling_mode=pooling_mode,
+        unpool_k=4,
     )
     model = GbeByteSLM(cfg)
     model.eval()
@@ -51,7 +65,8 @@ def test_strict_causal_autograd_zero_future_leakage(arch_type):
 
 
 @pytest.mark.parametrize("arch_type", ["byte_patch_flat", "fabyte_det", "fabyte_learned"])
-def test_strict_discrete_invariance_to_future_bytes(arch_type):
+@pytest.mark.parametrize("pooling_mode", ["mean", "cross_attn"])
+def test_strict_discrete_invariance_to_future_bytes(arch_type, pooling_mode):
     """Modifier les octets > t_cut ne change aucun logit <= t_cut."""
     torch.manual_seed(1)
     cfg = GbeByteConfig(
@@ -62,6 +77,8 @@ def test_strict_discrete_invariance_to_future_bytes(arch_type):
         n_heads=4,
         d_ff=64,
         max_seq_len=64,
+        pooling_mode=pooling_mode,
+        unpool_k=4,
     )
     model = GbeByteSLM(cfg)
     model.eval()
@@ -226,7 +243,8 @@ def test_boundary_dropout_preserves_utf8_and_causality():
     assert torch.allclose(l1, l2, atol=1e-6)
 
 
-def test_iso_parameter_alignment_option_a():
+@pytest.mark.parametrize("pooling_mode", ["cross_attn", "mean"])
+def test_iso_parameter_alignment_option_a(pooling_mode):
     """Verifie Option A : ecart total < 5% et M3A/M3B < M1_Byte_Naive en parametres totaux et hors emb."""
     specs = ("bpe", "byte_naive", "byte_patch_flat", "fabyte_det", "fabyte_learned")
     counts = {}
@@ -241,6 +259,8 @@ def test_iso_parameter_alignment_option_a():
             max_seq_len=2048,
             local_window_size=32,
             boundary_dropout=0.15,
+            pooling_mode=pooling_mode,
+            unpool_k=4,
             iso_params=True,
         )
         m = GbeByteSLM(cfg)
@@ -248,8 +268,117 @@ def test_iso_parameter_alignment_option_a():
 
     totals = [c["total_params"] for c in counts.values()]
     spread = (max(totals) - min(totals)) / float(min(totals))
-    assert spread < 0.05, f"Ecart iso-parametres trop grand : {spread:.4f} ({counts})"
+    assert spread < 0.05, f"Ecart iso-parametres trop grand ({pooling_mode}) : {spread:.4f} ({counts})"
     assert counts["fabyte_det"]["total_params"] < counts["byte_naive"]["total_params"]
     assert counts["fabyte_det"]["non_emb_params"] < counts["byte_naive"]["non_emb_params"]
     assert counts["fabyte_learned"]["total_params"] < counts["byte_naive"]["total_params"]
     assert counts["fabyte_learned"]["non_emb_params"] < counts["byte_naive"]["non_emb_params"]
+
+
+def test_intra_patch_positions_exact():
+    """Verifie les offsets intra-patch causaux et le bornage a max_intra_pos - 1."""
+    mask = torch.tensor(
+        [
+            [True, False, False, True, False, True],
+            [True, False, False, False, False, False],
+        ],
+        dtype=torch.bool,
+    )
+    pos = compute_intra_patch_positions(mask, max_intra_pos=4)
+    expected = torch.tensor(
+        [
+            [0, 1, 2, 0, 1, 0],
+            [0, 1, 2, 3, 3, 3],
+        ],
+        dtype=torch.long,
+    )
+    assert torch.equal(pos, expected)
+
+
+@pytest.mark.parametrize("arch_type", ["byte_patch_flat", "fabyte_det", "fabyte_learned"])
+def test_cross_attn_seq_len_1_and_variable_patch_counts(arch_type):
+    """Verifie les cas limites seq_len=1 et nombre variable de patches dans un lot."""
+    torch.manual_seed(23)
+    cfg = GbeByteConfig(
+        arch_type=arch_type,
+        vocab_size=256,
+        d_model=32,
+        n_layers=2,
+        n_heads=4,
+        d_ff=64,
+        max_seq_len=64,
+        max_patch_len=8,
+        pooling_mode="cross_attn",
+        unpool_k=4,
+    )
+    model = GbeByteSLM(cfg)
+    model.eval()
+
+    x_one = torch.tensor([[65]], dtype=torch.long)
+    logits_one = model(x_one)
+    assert logits_one.shape == (1, 1, 256)
+    assert torch.isfinite(logits_one).all()
+
+    s0 = text_to_bytes("a b c d e f g h")  # nombreux separateurs
+    s1 = text_to_bytes("abcdefghijklmno")  # un ou deux patches longs
+    n = min(len(s0), len(s1))
+    x_var = torch.tensor([s0[:n], s1[:n]], dtype=torch.long)
+    logits_var, aux = model(x_var, return_aux=True)
+    assert logits_var.shape == (2, n, 256)
+    assert torch.isfinite(logits_var).all()
+    counts = aux["start_mask"].sum(dim=1).tolist()
+    assert counts[0] != counts[1]
+    if arch_type != "fabyte_learned":
+        assert counts[0] > counts[1]
+
+
+def test_cross_attn_pooler_and_unpooler_receive_gradients():
+    """Verifie le flux de gradient vers pooler, unpooler, FaByteEmbedding et routeur."""
+    torch.manual_seed(31)
+    cfg = GbeByteConfig(
+        arch_type="fabyte_learned",
+        vocab_size=256,
+        d_model=32,
+        n_layers=2,
+        n_heads=4,
+        d_ff=64,
+        max_seq_len=64,
+        pooling_mode="cross_attn",
+        unpool_k=4,
+    )
+    model = GbeByteSLM(cfg)
+    raw = text_to_bytes("A Cotonou, l'intelligence artificielle progresse avec GbeByte.")
+    x = torch.tensor([raw[:-1]], dtype=torch.long)
+    y = torch.tensor([raw[1:]], dtype=torch.long)
+
+    logits, aux = model(x, return_aux=True)
+    ce = torch.nn.functional.cross_entropy(logits.reshape(-1, 256), y.reshape(-1))
+    loss = ce + 0.03 * aux["ratio_loss"]
+    loss.backward()
+
+    assert model.patch_pooler is not None
+    assert model.patch_unpooler is not None
+    assert model.byte_emb is not None
+
+    for param_name, param in (
+        ("pooler.w_q", model.patch_pooler.w_q.weight),
+        ("pooler.w_kv", model.patch_pooler.w_kv.weight),
+        ("pooler.w_o", model.patch_pooler.w_o.weight),
+        ("pooler.intra_pos_emb", model.patch_pooler.intra_pos_emb.weight),
+        ("unpooler.w_q", model.patch_unpooler.w_q.weight),
+        ("unpooler.w_kv", model.patch_unpooler.w_kv.weight),
+        ("unpooler.w_o", model.patch_unpooler.w_o.weight),
+        ("unpooler.intra_pos_emb", model.patch_unpooler.intra_pos_emb.weight),
+        ("unpooler.patch_rel_bias", model.patch_unpooler.patch_rel_bias),
+        ("byte_emb.w_g", model.byte_emb.w_g.weight),
+        ("byte_emb.w_d", model.byte_emb.w_d.weight),
+        ("byte_emb.w_fa", model.byte_emb.w_fa.weight),
+        ("byte_emb.residual", model.byte_emb.residual.weight),
+        ("patcher.w_q", model.patcher.w_q.weight),
+        ("patcher.w_k", model.patcher.w_k.weight),
+        ("patcher.logit_scale", model.patcher.logit_scale),
+        ("patcher.logit_bias", model.patcher.logit_bias),
+    ):
+        assert param.grad is not None, f"Gradient manquant sur {param_name}"
+        assert torch.isfinite(param.grad).all(), f"Gradient non fini sur {param_name}"
+        assert param.grad.abs().sum().item() > 0.0, f"Gradient nul sur {param_name}"

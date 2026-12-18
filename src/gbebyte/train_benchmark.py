@@ -321,6 +321,8 @@ def _save_plots(results: list[dict[str, Any]], out_dir: Path) -> None:
     ax.set_xticklabels(names, rotation=15, ha="right")
     ax.set_ylabel("Bits-Per-Byte (plus bas = meilleur)")
     ax.set_title("Ablation Francais : Compression BPB et robustesse aux coquilles")
+    if n10 and max(n10) > 0:
+        ax.set_ylim(0, max(n10) * 1.25)
     ax.legend()
     ax.grid(axis="y", linestyle=":", alpha=0.5)
     fig.tight_layout()
@@ -348,6 +350,8 @@ def _save_plots(results: list[dict[str, Any]], out_dir: Path) -> None:
     ax2.set_xticklabels([r["model"] for r in byte_results], rotation=20, ha="right")
     ax2.set_ylabel("Bits-Per-Byte (plus bas = meilleur)")
     ax2.set_title("Fidelite UTF-8 & octets de continuation")
+    if acc and max(acc) > 0:
+        ax2.set_ylim(0, max(acc) * 1.25)
     ax2.legend()
     ax2.grid(axis="y", linestyle=":", alpha=0.5)
     fig2.tight_layout()
@@ -434,6 +438,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             max_seq_len=max(2048, seq_len * 2),
             local_window_size=args.local_window,
             boundary_dropout=args.boundary_dropout,
+            pooling_mode=args.pooling_mode,
+            unpool_k=args.unpool_k,
             iso_params=iso_params,
         )
         if arch_type == "bpe":
@@ -485,6 +491,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 max_seq_len=max(2048, bpe_seq * 2),
                 local_window_size=args.local_window,
                 boundary_dropout=args.boundary_dropout,
+                pooling_mode=args.pooling_mode,
+                unpool_k=args.unpool_k,
                 iso_params=iso_params,
             )
             est_steps = max(m0_steps, int(round(m0_steps * (m3a_seconds / max(m0_seconds, 0.05)) * 1.25)))
@@ -512,7 +520,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     total_seconds = round(time.perf_counter() - t_all, 2)
     meta = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "version": "0.2.0",
+        "version": "0.3.0",
         "device": str(device),
         "gpu_name": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
         "quick_mode": bool(args.quick),
@@ -524,6 +532,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "batch_size": batch_size,
         "grad_accum": grad_accum,
         "iso_params": iso_params,
+        "pooling_mode": args.pooling_mode,
+        "unpool_k": args.unpool_k,
         "local_window_size": args.local_window,
         "boundary_dropout": args.boundary_dropout,
         "time_match_bpe": time_match_bpe,
@@ -545,11 +555,11 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     _save_plots(results, out_dir)
 
     lines = [
-        "# Rapport d'ablation GbeByte v0.2 (Francais sans tokeniseur)",
+        f"# Rapport d'ablation GbeByte v0.3 (Francais sans tokeniseur - pooling={args.pooling_mode}, unpool_k={args.unpool_k})",
         "",
         f"- Date : {meta['timestamp']} | Device : {meta['gpu_name']} | Duree : {total_seconds} s",
         f"- Corpus : {corpus_stats.get('source')} (Train: {corpus_stats.get('train_bytes')} octets, Val: {corpus_stats.get('val_bytes')}, Test: {corpus_stats.get('test_bytes')})",
-        f"- Configuration : seq_len={seq_len}, batch={batch_size}x{grad_accum}, iso_params={iso_params}, window={args.local_window}, boundary_dropout={args.boundary_dropout}",
+        f"- Configuration : seq_len={seq_len}, batch={batch_size}x{grad_accum}, iso_params={iso_params}, pooling={args.pooling_mode}, unpool_k={args.unpool_k}, window={args.local_window}, boundary_dropout={args.boundary_dropout}",
         f"- Ratio moyen BPE : {bytes_per_token:.3f} octets UTF-8 / token",
         "",
         "| Modele | Params Total | Hors Emb. | Compression | Val BPB | Test BPB | Accent BPB | Continuation BPB | Bruit 5% BPB | Bruit 10% BPB | Octets/s | Temps (s) | VRAM (Mo) |",
@@ -579,7 +589,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Benchmark ablation GbeByte v0.2")
+    p = argparse.ArgumentParser(description="Benchmark ablation GbeByte v0.3")
     p.add_argument("--quick", action="store_true", help="Mode rapide CPU sur corpus synthetique")
     p.add_argument("--wiki-only", action="store_true", help="Desactive FineWeb-2 et utilise uniquement Wikipedia FR")
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda"])
@@ -595,6 +605,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--grad-accum", type=int, default=2)
     p.add_argument("--bpe-vocab", type=int, default=8192)
+    p.add_argument("--pooling-mode", type=str, default="cross_attn", choices=["cross_attn", "mean"])
+    p.add_argument("--unpool-k", type=int, default=4)
     p.add_argument("--local-window", type=int, default=32)
     p.add_argument("--boundary-dropout", type=float, default=0.15)
     p.add_argument("--iso-params", action=argparse.BooleanOptionalAction, default=True)
