@@ -10,6 +10,7 @@ venv/
 uv.lock
 .pytest_cache/
 data_cache/
+kaggle/retours/
 results/
 results_*/
 *.pt

@@ -1,0 +1,20 @@
+{
+  "timestamp": "2026-12-18 12:10:31",
+  "device": "cuda",
+  "gpu_name": "Tesla T4",
+  "quick_mode": false,
+  "corpus": {
+    "source": "50% wikimedia/wikipedia:20231101.fr + 50% HuggingFaceFW/fineweb-2:fra_Latn",
+    "seed": 42,
+    "train_bytes": 80119988,
+    "val_bytes": 1675812,
+    "test_bytes": 2094785,
+    "docs_total": 6483
+  },
+  "bytes_per_bpe_token": 3.5908,
+  "d_model": 384,
+  "n_layers": 6,
+  "seq_len": 512,
+  "max_bytes_seen_target": 12000000,
+  "total_seconds": 666.81
+}

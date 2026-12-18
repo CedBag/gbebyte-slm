@@ -1,0 +1,6 @@
+model,arch_type,total_params,non_emb_params,bytes_seen,train_seconds,peak_vram_mb,compression_ratio,val_bpb,test_bpb,ascii_bpb,accented_byte_bpb,continuation_bpb,noise_5pct_bpb,noise_10pct_bpb,throughput_bytes_per_s
+M0_BPE_Baseline,bpe,13767552,10621824,12003576,54.21,746.9,3.591,2.0406,2.0061,nan,nan,nan,2.8328,3.4354,335576.3
+M1_Byte_Naive,byte_naive,10720128,10621824,12001280,157.92,1247.2,1.0,1.8332,1.8108,1.8866,1.8814,0.8963,2.6469,3.3126,96689.8
+M2_Byte_Patch_Flat,byte_patch_flat,15006336,14908032,12001280,121.66,1288.8,5.07,1.8372,1.8061,1.8826,1.9428,0.8836,2.715,3.4171,153708.3
+M3A_FaByte_Det,fabyte_det,15160320,14908032,12001280,133.77,1821.2,4.361,1.8317,1.7982,1.8748,1.9772,0.8695,2.7401,3.4611,135810.0
+M3B_FaByte_Learned,fabyte_learned,15455234,15202946,12001280,144.27,1499.0,3.562,1.8464,1.8155,1.8851,1.916,0.8198,2.7334,3.4485,124626.1

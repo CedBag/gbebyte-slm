@@ -2,8 +2,9 @@
 
 **Petit Modèle de Langage (SLM) Sans Tokeniseur fondé sur l'isomorphisme exact `1 Octet UTF-8 <-> 1 Du de Matrice-256`**
 
-> Projet compagnon de recherche Phase 2A pour [Matrice-256 / bokono](https://github.com/CedBag/matrice-256), construit au-dessus du package PyPI `bokono>=4.3.0` (`pip install bokono`).
-> *Nom :* **Gbe** (premier Kpoli canonique `0000` et mot fongbè désignant la vie / la parole / le langage) + **Byte** (l'octet universel de 8 bits = 1 Du sur `16 x 16 = 256` états).
+> **Statut :** Prototype de recherche Phase 2A en cours d'expérimentation GPU (premiers résultats reproductibles vérifiés sur Kaggle Tesla T4 `v0.1`).
+> Compagnon de [Matrice-256 / bokono](https://github.com/CedBag/matrice-256), construit au-dessus du package PyPI `bokono>=4.3.0` (`pip install bokono`).
+> *Origine du nom :* **Gbè** (premier Kpoli canonique `0000` et mot fongbè désignant la vie / la parole / le langage) + **Byte** (l'octet universel de 8 bits = 1 Du sur `16 x 16 = 256` états).
 
 ---
 
@@ -30,6 +31,29 @@ Cinq architectures sont évaluées à budget d'octets UTF-8 bruts comparables su
 
 ---
 
+## Premiers résultats vérifiés (Kaggle Tesla T4, `v0.1`)
+
+Exécution complète en **`666,81 s` (`11 min 07 s`)** sur **Tesla T4**, `80,1 Mo` `Train` / `1,68 Mo` `Val` / `2,09 Mo` `Test` (`6 483` documents, `12,0 Mo` d'octets UTF-8 vus par modèle, ratio BPE `3,591` octets/token). Voir le [rapport brut complet](docs/benchmarks_v01_kaggle.md) et les [résultats CSV](docs/ablation_results_v01.csv) :
+
+| Modèle | Params Totaux | Hors Emb. | Compression | `Val BPB` | `Test BPB` | `Continuation BPB` (`10xx`) | Bruit 5 % BPB | Débit (`octets/s`) |
+|---|---|---|---|---|---|---|---|---|
+| `M0_BPE_Baseline` | `13 767 552` | `10 621 824` | `3,591` | `2,0406` | `2,0061` | - | `2,8328` | **`335 576,3`** |
+| `M1_Byte_Naive` | `10 720 128` | `10 621 824` | `1,000` | `1,8332` | `1,8108` | `0,8963` | **`2,6469`** | `96 689,8` |
+| `M2_Byte_Patch_Flat` | `15 006 336` | `14 908 032` | `5,070` | `1,8372` | `1,8061` | `0,8836` | `2,7150` | `153 708,3` |
+| **`M3A_FaByte_Det`** | `15 160 320` | `14 908 032` | `4,361` | **`1,8317`** | **`1,7982`** | `0,8695` | `2,7401` | `135 810,0` |
+| **`M3B_FaByte_Learned`** | `15 455 234` | `15 202 946` | **`3,562`** | `1,8464` | `1,8155` | **`0,8198`** | `2,7334` | `124 626,1` |
+
+![Ablation BPB et robustesse aux coquilles v0.1](https://raw.githubusercontent.com/CedBag/gbebyte-slm/main/docs/figures/fig1_bpb_and_noise.png)
+
+![Débit d'inférence et fidélité multi-octets v0.1](https://raw.githubusercontent.com/CedBag/gbebyte-slm/main/docs/figures/fig2_efficiency_and_accents.png)
+
+**Principaux constats et limites documentées (`v0.1` -> pistes `v0.2`) :**
+- **`M3A_FaByte_Det` se classe 1er/5 en `Test BPB` (`1,7982`)**, battant `M0_BPE_Baseline` (`2,0061`) à quantité de texte lue égale (`12 Mo`), `M1_Byte_Naive` (`1,8108`) avec `+40,5 %` de débit en plus, et `M2_Byte_Patch_Flat` (`1,8061`) à nombre exactement égal de paramètres hors embedding (`14 908 032`).
+- **`M3B_FaByte_Learned` obtient le meilleur score sur les octets de continuation UTF-8 (`0,8198` bit, `-8,5 %` vs `M1_Naive`)** et retrouve sans dictionnaire une granularité (`3,562`) proche du BPE (`3,591`).
+- **Limites et chantiers `v0.2` :** (1) `M1_Naive` reste meilleur sous bruit typographique (car la suppression d'espaces décale les coupures de patches : correction prévue par *boundary dropout* + attention locale sur fenêtre), (2) égaliser strictement les paramètres totaux (`~10-12M`) et le temps GPU entre `M0_BPE` (`54,2 s`) et `M3A` (`133,8 s`), et (3) monter à `seq_len = 1024-2048` et `50-80 Mo` vus avant le banc d'essai Phase 2B sur langues africaines (fongbè, yoruba).
+
+---
+
 ## Démarrage rapide (local CPU & Kaggle T4)
 
 ```bash
@@ -43,11 +67,10 @@ python -m gbebyte.train_benchmark --quick --device cpu --out-dir results_quick
 python -m gbebyte.train_benchmark --target-mb 80 --max-bytes-seen 12000000 --device cuda --out-dir results_gbebyte_v1 --zip-path results_gbebyte_v1.zip
 ```
 
-### Exécution sur Kaggle depuis ce dépôt privé
+### Exécution sur Kaggle
 
-1. Créez un *Fine-grained Personal Access Token* GitHub en **lecture seule** (`Contents: Read-only` sur `gbebyte-slm` uniquement).
-2. Dans Kaggle (*Add-ons -> Secrets*), enregistrez ce token sous le nom **`GITHUB_TOKEN`** et activez-le pour le notebook.
-3. Importez `kaggle/gbebyte_french_ablation_v1.ipynb`, activez **GPU T4 x1** et **Internet**, puis lancez *Run All* : le notebook clone le dépôt via le secret puis nettoie aussitôt l'URL distante dans `.git/config`.
+- **Dépôt public :** importez directement `kaggle/gbebyte_french_ablation_v1.ipynb`, activez **GPU T4 x1** et **Internet**, puis lancez *Run All* (aucun token requis).
+- **Si vous basculez le dépôt en privé :** ajoutez un token GitHub en lecture seule sous le secret Kaggle **`GITHUB_TOKEN`** (*Add-ons -> Secrets*), le notebook le lira puis nettoiera aussitôt `.git/config`.
 
 ---
 
