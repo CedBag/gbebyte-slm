@@ -1,0 +1,82 @@
+LICENCE DE RECHERCHE ACADÉMIQUE ET D'ÉVALUATION - GBEBYTE (GBEBYTE-SLM)
+==========================================================================
+
+Copyright (c) 2026 Cedoque BAGBONON, Projet Matrice-256.
+Tous droits réservés.
+
+La présente licence régit l'accès, la lecture, l'exécution et l'évaluation
+du logiciel "GbeByte" (`gbebyte-slm`, Projet Matrice-256), incluant son
+code source, ses modules d'architecture (`GbeByteSLM`, `FaByteEmbedding`,
+`DeterministicKpoliPatcher`, `LearnedHNetKpoliPatcher`), ses scripts de
+test et d'ablation, ainsi que sa documentation technique.
+
+1. PÉRIMÈTRE DE PROPRIÉTÉ INTELLECTUELLE ET RESPECT DU PATRIMOINE CULTUREL
+--------------------------------------------------------------------------
+L'implémentation logicielle, l'architecture informatique, le code source,
+les scripts expérimentaux et la documentation originale présents dans ce
+dépôt sont la propriété intellectuelle exclusive de Cedoque BAGBONON.
+
+La présente licence ne revendique aucune appropriation exclusive du
+patrimoine culturel immatériel du Fâ béninois et ouest-africain, qui
+demeure un patrimoine collectif historique. Toute référence académique ou
+scientifique à ce travail doit mentionner de manière appropriée l'auteur du
+logiciel ainsi que l'ancrage culturel béninois dont s'inspire la
+formalisation combinatoire.
+
+2. DROITS ACCORDÉS (RECHERCHE ACADÉMIQUE ET ÉVALUATION)
+-------------------------------------------------------
+L'auteur accorde gratuitement à tout utilisateur autorisé une licence non
+exclusive, non transférable et révocable permettant de :
+- Cloner, lire et inspecter le code source à des fins d'évaluation
+  académique, d'audit technique ou de vérification scientifique par les
+  pairs (peer-review).
+- Exécuter le logiciel localement à des fins strictement non commerciales
+  de recherche scientifique, d'enseignement ou de reproduction des
+  expériences publiées.
+- Citer le dépôt, ses résultats et sa documentation dans des publications
+  académiques, rapports d'étude ou mémoires, sous réserve de mentionner
+  l'auteur et l'URL officielle du projet.
+
+3. USAGES INTERDITS SANS AUTORISATION ÉCRITE PRÉALABLE
+------------------------------------------------------
+Sauf accord écrit préalable de l'auteur, il est strictement interdit de :
+- Utiliser ce logiciel, en tout ou en partie, à des fins commerciales,
+  industrielles, lucratives ou au sein d'un produit ou service payant.
+- Redistribuer, republier, sous-licencier, vendre ou proposer ce code
+  source ou ses dérivés à des tiers (y compris sous forme de package, de
+  service hébergé ou d'API).
+- Créer et diffuser publiquement des oeuvres dérivées commerciales ou des
+  forks redistribués sans autorisation explicite.
+- Déposer des brevets ou autres titres de propriété industrielle portant
+  sur l'implémentation logicielle divulguée dans ce dépôt sans le
+  consentement écrit de l'auteur.
+- Tenter d'extraire, de reconstruire ou de publier des données privées
+  ou paramètres propriétaires non publiés publiquement.
+
+4. LIMITATION DE GARANTIE ET DE RESPONSABILITÉ (DISCLAIMER)
+-----------------------------------------------------------
+CE LOGICIEL EST FOURNI "EN L'ÉTAT" (AS IS), SANS GARANTIE D'AUCUNE SORTE,
+EXPRESSE OU IMPLICITE, Y COMPRIS, SANS S'Y LIMITER, LES GARANTIES DE
+QUALITÉ MARCHANDE, D'ADÉQUATION À UN USAGE PARTICULIER ET D'ABSENCE DE
+CONTREFAÇON.
+
+EN PARTICULIER, CE LOGICIEL EST UN PROTOTYPE DE RECHERCHE ET NE CONSTITUE
+PAS UN SYSTÈME CERTIFIÉ POUR DES USAGES CRITIQUES. EN AUCUN CAS L'AUTEUR NE
+POURRA ÊTRE TENU RESPONSABLE DE TOUT DOMMAGE DIRECT, INDIRECT, ACCESSOIRE
+OU CONSÉCUTIF RÉSULTANT DE L'UTILISATION OU DE L'IMPOSSIBILITÉ D'UTILISER
+CE LOGICIEL.
+
+5. DROIT APPLICABLE
+-------------------
+La présente licence est régie par le droit applicable en République du
+Bénin ainsi que par les conventions internationales relatives au droit
+d'auteur et à la propriété intellectuelle (notamment dans le cadre de
+l'OAPI).
+
+6. CONTACT ET DEMANDES D'AUTORISATION
+-------------------------------------
+Pour toute demande de licence commerciale, de partenariat de recherche ou
+d'autorisation spécifique :
+- Auteur : Cedoque BAGBONON (Projet Matrice-256)
+- Email  : projet.matrice256@protonmail.com
+- Dépôt  : https://github.com/CedBag/gbebyte-slm

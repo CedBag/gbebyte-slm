@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gbebyte"
+version = "0.1.0"
+description = "GbeByte (gbebyte-slm): Tokenizer-free Small Language Model grounded in the UTF-8 <-> Matrice-256 (Fa) binary isomorphism"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [
+  {name = "Cedoque Bagbonon", email = "projet.matrice256@protonmail.com"},
+]
+keywords = [
+  "tokenizer-free",
+  "byte-level-llm",
+  "neuro-symbolic-ai",
+  "matrice-256",
+  "bokono",
+  "african-ai",
+]
+dependencies = [
+  "torch>=2.1.0",
+  "numpy>=1.24.0",
+  "bokono>=4.3.0",
+]
+
+[project.optional-dependencies]
+train = [
+  "datasets>=2.19.0",
+  "tokenizers>=0.19.0",
+  "matplotlib>=3.8.0",
+]
+dev = [
+  "pytest>=8.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
