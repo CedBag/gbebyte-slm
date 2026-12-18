@@ -31,9 +31,34 @@ Cinq architectures sont évaluées à budget d'octets UTF-8 bruts comparables su
 
 ---
 
-## Premiers résultats vérifiés (Kaggle Tesla T4, `v0.1`)
+## Résultats vérifiés `v0.2` (Kaggle Tesla T4, `iso-params`, `seq_len = 1024`, `48 Mo` vus)
 
-Exécution complète en **`666,81 s` (`11 min 07 s`)** sur **Tesla T4**, `80,1 Mo` `Train` / `1,68 Mo` `Val` / `2,09 Mo` `Test` (`6 483` documents, `12,0 Mo` d'octets UTF-8 vus par modèle, ratio BPE `3,591` octets/token). Voir le [rapport brut complet](docs/benchmarks_v01_kaggle.md) et les [résultats CSV](docs/ablation_results_v01.csv) :
+Exécution complète en **`2 928,14 s` (`48 min 48 s`)** sur **Tesla T4** (`d_model = 384`, `n_layers = 6`, `seq_len = 1024`, `batch_size = 8`, `grad_accum = 2`, `local_window_size = 32`, `boundary_dropout = 0.15`, `iso_params = true`, `time_match_bpe = true`), corpus `50 % Wikipedia FR + 50 % FineWeb-2 FR` (`8 593` documents, `100,06 Mo` `Train` / `2,11 Mo` `Val` / `2,69 Mo` `Test`, `48,0 Mo` d'octets vus par modèle et `118,0 Mo` pour `M0_BPE_TimeMatched`, ratio BPE `3,589` octets/token). Voir le [rapport brut complet v0.2](docs/benchmarks_v02_kaggle.md), les [métadonnées JSON](docs/benchmarks_v02_metadata.json) et les [résultats CSV v0.2](docs/ablation_results_v02.csv) :
+
+| Modèle | Params Totaux | Hors Emb. | Compression | `Val BPB` | `Test BPB` | `Accented BPB` (`>=128`) | `Continuation BPB` (`10xx`) | Bruit 5 % BPB | Débit (`octets/s`) | Temps GPU (s) | VRAM (Mo) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `M0_BPE_Baseline` (`48 Mo`) | `13 767 552` | `10 621 824` | `3,589` | `1,6880` | `1,6566` | - | - | `2,6294` | `310 698,8` | **`196,01`** | **`805,5`** |
+| `M1_Byte_Naive` (`48 Mo`) | `14 260 608` | `14 162 304` | `1,000` | **`1,6050`** | **`1,5850`** | **`1,6280`** | **`0,6746`** | **`2,5553`** | `75 036,1` | `773,34` | `1 699,1` |
+| `M2_Byte_Patch_Flat` (`48 Mo`) | `13 677 696` | `13 579 392` | `5,084` | `1,6801` | `1,6532` | `1,7285` | `0,7213` | `2,6432` | `163 607,8` | `432,89` | `1 338,6` |
+| **`M3A_FaByte_Det`** (`48 Mo`) | `13 831 680` | `13 579 392` | `4,372` | `1,6597` | `1,6345` | `1,7555` | `0,7168` | `2,6625` | `148 053,1` | `478,13` | `1 461,9` |
+| `M0_BPE_TimeMatched` (`118 Mo`) | `13 767 552` | `10 621 824` | `3,589` | `1,4276` | `1,4214` | - | - | `2,5232` | **`310 967,8`** | `478,85` | `818,1` |
+| **`M3B_FaByte_Learned`** (`48 Mo`) | `14 126 594` | `13 874 306` | **`3,718`** | `1,6809` | `1,6607` | `1,7102` | `0,7017` | `2,6697` | `146 069,6` | `514,32` | `1 664,1` |
+
+![Ablation BPB et robustesse aux coquilles v0.2](https://raw.githubusercontent.com/CedBag/gbebyte-slm/main/docs/figures/fig1_v02_bpb_and_noise.png)
+
+![Débit d'inférence et fidélité multi-octets v0.2](https://raw.githubusercontent.com/CedBag/gbebyte-slm/main/docs/figures/fig2_v02_efficiency_and_accents.png)
+
+**Principaux constats et limites honnêtes (`v0.2`) :**
+- **L'apport intrinsèque de Matrice-256 fait plus que doubler à `48 Mo` :** à nombre strictement identique de paramètres hors embedding (`13 579 392`), **`M3A_FaByte_Det` (`1,6345`)** creuse son écart face à **`M2_Byte_Patch_Flat` (`1,6532`)** de `-0,0079` (`v0.1`) à **`-0,0187` BPB** (`x2,37`), et bat **`M0_BPE_Baseline` (`1,6566`)** à quantité égale de texte lu (`48 Mo`).
+- **Efficacité réelle sur contexte long (`seq_len = 1024`) :** grâce à `LocalWindowAttention` (`w = 32`), **`M3A_FaByte_Det`** atteint **`1,97x` (`+97,3 %`) le débit d'inférence** de `M1_Byte_Naive` (`148 053,1` vs `75 036,1` octets/s), **`-38,2 %` de temps GPU** (`478,13 s` vs `773,34 s`) et **`-14,0 %` de VRAM pic** (`1 461,9` vs `1 699,1` Mo).
+- **`M3B_FaByte_Learned`** obtient les meilleurs scores des modèles à patches sur les accents (`1,7102`) et les octets de continuation UTF-8 (`0,7017` bit), avec une compression apprise de `3,718`.
+- **Critiques transparentes pour la suite :** (1) à temps GPU égal (`478,85 s`), **`M0_BPE_TimeMatched`** (`1,4214` BPB) lit `2,46x` plus de texte (`117,97 Mo`) en français propre, mais chute de **`+1,9186` BPB** dès 10 % de coquilles (`3,3400`) ; (2) **`M1_Byte_Naive`** (`1,5850`) reste devant `M3A` en précision pure (`-0,0495` BPB) car le *mean-pooling* intra-patch lisse les détails fins (chantier **`v0.3` : *cross-attention pooling* style BLT**) ; (3) l'avantage compétitif sans tokeniseur doit maintenant être mesuré en **Phase 2B (Fongbè + Yoruba + Français)**.
+
+---
+
+## Archive : Premiers résultats vérifiés (Kaggle Tesla T4, `v0.1`)
+
+Exécution complète en **`666,81 s` (`11 min 07 s`)** sur **Tesla T4**, `80,1 Mo` `Train` / `1,68 Mo` `Val` / `2,09 Mo` `Test` (`6 483` documents, `12,0 Mo` d'octets UTF-8 vus par modèle, ratio BPE `3,591` octets/token). Voir le [rapport brut complet v0.1](docs/benchmarks_v01_kaggle.md) et les [résultats CSV v0.1](docs/ablation_results_v01.csv) :
 
 | Modèle | Params Totaux | Hors Emb. | Compression | `Val BPB` | `Test BPB` | `Continuation BPB` (`10xx`) | Bruit 5 % BPB | Débit (`octets/s`) |
 |---|---|---|---|---|---|---|---|---|
@@ -46,11 +71,6 @@ Exécution complète en **`666,81 s` (`11 min 07 s`)** sur **Tesla T4**, `80,1 M
 ![Ablation BPB et robustesse aux coquilles v0.1](https://raw.githubusercontent.com/CedBag/gbebyte-slm/main/docs/figures/fig1_bpb_and_noise.png)
 
 ![Débit d'inférence et fidélité multi-octets v0.1](https://raw.githubusercontent.com/CedBag/gbebyte-slm/main/docs/figures/fig2_efficiency_and_accents.png)
-
-**Principaux constats et limites documentées (`v0.1` -> pistes `v0.2`) :**
-- **`M3A_FaByte_Det` se classe 1er/5 en `Test BPB` (`1,7982`)**, battant `M0_BPE_Baseline` (`2,0061`) à quantité de texte lue égale (`12 Mo`), `M1_Byte_Naive` (`1,8108`) avec `+40,5 %` de débit en plus, et `M2_Byte_Patch_Flat` (`1,8061`) à nombre exactement égal de paramètres hors embedding (`14 908 032`).
-- **`M3B_FaByte_Learned` obtient le meilleur score sur les octets de continuation UTF-8 (`0,8198` bit, `-8,5 %` vs `M1_Naive`)** et retrouve sans dictionnaire une granularité (`3,562`) proche du BPE (`3,591`).
-- **Limites et chantiers `v0.2` :** (1) `M1_Naive` reste meilleur sous bruit typographique (car la suppression d'espaces décale les coupures de patches : correction prévue par *boundary dropout* + attention locale sur fenêtre), (2) égaliser strictement les paramètres totaux (`~10-12M`) et le temps GPU entre `M0_BPE` (`54,2 s`) et `M3A` (`133,8 s`), et (3) monter à `seq_len = 1024-2048` et `50-80 Mo` vus avant le banc d'essai Phase 2B sur langues africaines (fongbè, yoruba).
 
 ---
 
