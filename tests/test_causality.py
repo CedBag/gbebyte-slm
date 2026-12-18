@@ -12,7 +12,7 @@ from gbebyte.patching import (
     compute_intra_patch_positions,
 )
 from gbebyte.transformer import LocalWindowTransformerBlock
-from gbebyte.utf8_fa import BYTE_IS_CONTINUATION, text_to_bytes
+from gbebyte.utf8_fa import BYTE_IS_CONTINUATION, BYTE_IS_NON_SPLITTABLE, text_to_bytes
 
 
 @pytest.mark.parametrize(
@@ -382,3 +382,56 @@ def test_cross_attn_pooler_and_unpooler_receive_gradients():
         assert param.grad is not None, f"Gradient manquant sur {param_name}"
         assert torch.isfinite(param.grad).all(), f"Gradient non fini sur {param_name}"
         assert param.grad.abs().sum().item() > 0.0, f"Gradient nul sur {param_name}"
+
+
+def test_default_pooling_mode_is_mean():
+    assert GbeByteConfig().pooling_mode == "mean"
+    assert build_ablation_config("fabyte_det").pooling_mode == "mean"
+
+
+def test_combining_tones_never_split_from_base_vowels():
+    """Les diacritiques tonaux combinants (0xCC/0xCD) restent colles a leur voyelle."""
+    text = "ɛ\u0301 ɔ\u0300 ẹ\u0301 ọ\u0300 ɖ\u0300"
+    raw = text_to_bytes(text)
+    x = torch.tensor([raw], dtype=torch.long)
+    h = torch.randn(1, len(raw), 32)
+    is_non_split = torch.tensor([bool(BYTE_IS_NON_SPLITTABLE[b]) for b in raw], dtype=torch.bool).unsqueeze(0)
+
+    assert any(b in (0xCC, 0xCD) for b in raw)
+
+    det = DeterministicKpoliPatcher(max_patch_len=2)
+    mask_det, _, _, _ = det(x, h)
+    assert not bool((mask_det & is_non_split).any().item())
+
+    learned = LearnedHNetKpoliPatcher(d_model=32, target_ratio=2.0)
+    with torch.no_grad():
+        learned.logit_bias.fill_(10.0)
+    mask_learned, _, _, _ = learned(x, h)
+    assert not bool((mask_learned & is_non_split).any().item())
+
+
+@pytest.mark.parametrize("arch_type", ["fabyte_det", "fabyte_learned"])
+def test_causality_on_fongbe_and_yoruba_multibyte(arch_type):
+    """Causalite stricte autograd (grad_futur == 0) sur texte reel fongbe et yoruba."""
+    torch.manual_seed(42)
+    cfg = GbeByteConfig(
+        arch_type=arch_type,
+        vocab_size=256,
+        d_model=32,
+        n_layers=2,
+        n_heads=4,
+        d_ff=64,
+        max_seq_len=128,
+        max_patch_len=8,
+        pooling_mode="mean",
+    )
+    model = GbeByteSLM(cfg)
+    model.eval()
+    raw = text_to_bytes("Wěmàxòkplé ɖò Benɛɛto, Ìlera ní Yorùbá pè ní oògùn ọrọ̀.")[:36]
+    x = torch.tensor([raw], dtype=torch.long)
+    for query_t in [0, 5, 14, len(raw) - 2]:
+        e_in = model.embed_input_tokens(x).detach().requires_grad_(True)
+        logits, _ = model.forward_from_embeddings(x, e_in)
+        logits[0, query_t].sum().backward()
+        assert e_in.grad is not None
+        assert e_in.grad[0, query_t + 1 :].abs().max().item() == 0.0

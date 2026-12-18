@@ -19,7 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from gbebyte.transformer import RMSNorm
-from gbebyte.utf8_fa import BYTE_IS_CONTINUATION, BYTE_IS_SEPARATOR
+from gbebyte.utf8_fa import BYTE_IS_CONTINUATION, BYTE_IS_NON_SPLITTABLE, BYTE_IS_SEPARATOR
 
 
 def _apply_deterministic_max_len(
@@ -304,9 +304,10 @@ class NaiveSpacePatcher(nn.Module):
 
 
 class DeterministicKpoliPatcher(nn.Module):
-    """Version A (M3A_FaByte_Det) : separateurs + garde-fou strict UTF-8 par Kpoli gauche."""
+    """Version A (M3A_FaByte_Det) : separateurs + garde-fou strict UTF-8 & tons combinants par Kpoli."""
 
     is_cont_lut: torch.Tensor
+    is_non_splittable_lut: torch.Tensor
     is_sep_lut: torch.Tensor
 
     def __init__(self, max_patch_len: int = 8, boundary_dropout: float = 0.0) -> None:
@@ -314,6 +315,7 @@ class DeterministicKpoliPatcher(nn.Module):
         self.max_patch_len = int(max_patch_len)
         self.boundary_dropout = float(boundary_dropout)
         self.register_buffer("is_cont_lut", torch.tensor(BYTE_IS_CONTINUATION, dtype=torch.bool))
+        self.register_buffer("is_non_splittable_lut", torch.tensor(BYTE_IS_NON_SPLITTABLE, dtype=torch.bool))
         self.register_buffer("is_sep_lut", torch.tensor(BYTE_IS_SEPARATOR, dtype=torch.bool))
 
     def forward(
@@ -324,7 +326,7 @@ class DeterministicKpoliPatcher(nn.Module):
         if seq_len > 1:
             cand[:, 1:] = self.is_sep_lut[x[:, :-1]]
         cand = _drop_candidate_boundaries(cand, self.boundary_dropout, self.training)
-        can_split = ~self.is_cont_lut[x]
+        can_split = ~self.is_non_splittable_lut[x]
         start_mask = _apply_deterministic_max_len(cand, can_split=can_split, max_patch_len=self.max_patch_len)
         zero = h_local.sum() * 0.0
         comp_ratio = torch.tensor(float(seq_len), device=x.device, dtype=torch.float32) / start_mask.sum(dim=1).float().mean().clamp(min=1.0)
@@ -332,14 +334,15 @@ class DeterministicKpoliPatcher(nn.Module):
 
 
 class LearnedHNetKpoliPatcher(nn.Module):
-    """Version B (M3B_FaByte_Learned) : routeur appris style H-Net + garde-fou Kpoli gauche.
+    """Version B (M3B_FaByte_Learned) : routeur appris style H-Net + garde-fou Kpoli (UTF-8 & tons).
 
     Calcule la dissimilarite cosinus causale entre q(h_t) et k(h_{t-1}), impose p_t = 0
-    sur tous les octets de continuation UTF-8 (i in {8..11}, SA..TURUKPE), applique un gate
-    STE sur le dechunking et optimise la Ratio Loss exacte de compression cible N.
+    sur tous les octets de continuation UTF-8 (10xx) et diacritiques combinants (0xCC/0xCD),
+    applique un gate STE sur le dechunking et optimise la Ratio Loss exacte de compression cible N.
     """
 
     is_cont_lut: torch.Tensor
+    is_non_splittable_lut: torch.Tensor
 
     def __init__(self, d_model: int, target_ratio: float = 4.0) -> None:
         super().__init__()
@@ -347,6 +350,7 @@ class LearnedHNetKpoliPatcher(nn.Module):
             raise ValueError(f"target_ratio doit etre > 1.0, recu {target_ratio}")
         self.target_ratio = float(target_ratio)
         self.register_buffer("is_cont_lut", torch.tensor(BYTE_IS_CONTINUATION, dtype=torch.bool))
+        self.register_buffer("is_non_splittable_lut", torch.tensor(BYTE_IS_NON_SPLITTABLE, dtype=torch.bool))
 
         self.w_q = nn.Linear(d_model, d_model, bias=False)
         self.w_k = nn.Linear(d_model, d_model, bias=False)
@@ -379,7 +383,7 @@ class LearnedHNetKpoliPatcher(nn.Module):
         else:
             p_all = torch.ones(bsz, 1, device=device, dtype=torch.float32)
 
-        allowed = ~self.is_cont_lut[x]
+        allowed = ~self.is_non_splittable_lut[x]
         allowed[:, 0] = True
 
         # Garde-fou structurel : aucun decoupage possible sur octet de continuation 10xx

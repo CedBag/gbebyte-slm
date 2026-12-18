@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+import unicodedata
 
 import torch
 import torch.nn.functional as F
@@ -109,6 +110,74 @@ def inject_french_typo_noise(text: str, noise_rate: float = 0.05, seed: int = 42
                     out.append(ch)
                     out.append(ch)
                 # Sinon suppression du caractere (~25%)
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+_AFRICAN_BASE_MAP = {"ɛ": "e", "ɔ": "o", "ɖ": "d", "Ɛ": "E", "Ɔ": "O", "Ɖ": "D"}
+
+
+def _strip_tonal_or_accent(ch: str) -> str:
+    nfd = unicodedata.normalize("NFD", ch)
+    stripped = "".join(_AFRICAN_BASE_MAP.get(c, c) for c in nfd if unicodedata.category(c) != "Mn")
+    return stripped
+
+
+def _is_non_ascii_or_tonal(ch: str) -> bool:
+    if ord(ch) >= 128:
+        return True
+    return False
+
+
+def inject_multilingual_typo_noise(text: str, noise_rate: float = 0.05, seed: int = 42) -> str:
+    """Injecte des coquilles multilingues (FR/YO/FON : suppression d'accents, tons, points souscrits, inversions)."""
+    if noise_rate <= 0.0 or len(text) < 2:
+        return text
+    rng = random.Random(seed)
+    chars = list(text)
+    out: list[str] = []
+    i = 0
+    n = len(chars)
+    while i < n:
+        ch = chars[i]
+        if rng.random() < noise_rate:
+            if unicodedata.category(ch) == "Mn":
+                # Omet occasionnellement une marque combinante (ton ou point souscrit)
+                if rng.random() >= 0.80:
+                    out.append(ch)
+            elif _is_non_ascii_or_tonal(ch):
+                stripped = _strip_tonal_or_accent(ch)
+                if stripped != ch and rng.random() < 0.75:
+                    out.append(stripped)
+                elif (
+                    i + 1 < n
+                    and chars[i + 1] != "\n"
+                    and unicodedata.category(chars[i + 1]) != "Mn"
+                ):
+                    out.append(chars[i + 1])
+                    out.append(ch)
+                    i += 1
+                else:
+                    out.append(ch)
+            elif ch == " ":
+                if rng.random() < 0.30:
+                    out.append("  ")
+            else:
+                r = rng.random()
+                if (
+                    r < 0.45
+                    and i + 1 < n
+                    and chars[i + 1] != "\n"
+                    and unicodedata.category(chars[i + 1]) != "Mn"
+                ):
+                    out.append(chars[i + 1])
+                    out.append(ch)
+                    i += 1
+                elif r < 0.75:
+                    out.append(ch)
+                    out.append(ch)
         else:
             out.append(ch)
         i += 1

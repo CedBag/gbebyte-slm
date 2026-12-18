@@ -50,7 +50,7 @@ class GbeByteConfig:
     target_ratio: float = 4.0
     local_window_size: int = 32
     boundary_dropout: float = 0.15
-    pooling_mode: str = "cross_attn"
+    pooling_mode: str = "mean"
     unpool_k: int = 4
     max_intra_pos: int = 32
     use_conv: bool = True
@@ -290,7 +290,7 @@ def build_ablation_config(
     max_seq_len: int = 2048,
     local_window_size: int = 32,
     boundary_dropout: float = 0.15,
-    pooling_mode: str = "cross_attn",
+    pooling_mode: str = "mean",
     unpool_k: int = 4,
     iso_params: bool = True,
 ) -> GbeByteConfig:

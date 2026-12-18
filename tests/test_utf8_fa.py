@@ -9,8 +9,10 @@ from bokono.core.fa_matrix import FaMatrix
 
 from gbebyte.utf8_fa import (
     BYTE_FA_VEC,
+    BYTE_IS_COMBINING_LEAD,
     BYTE_IS_CONTINUATION,
     BYTE_IS_MULTIBYTE_START,
+    BYTE_IS_NON_SPLITTABLE,
     BYTE_IS_SEPARATOR,
     BYTE_LEFT_IDX,
     BYTE_RIGHT_IDX,
@@ -76,3 +78,15 @@ def test_text_bytes_roundtrip_french_and_african_chars():
     sample = "À Cotonou, l'été béninois étudie le Fâ : Gbè, Mèdji, œ, ç, ɛ, ɔ."
     ids = text_to_bytes(sample)
     assert bytes_to_text(ids) == sample
+
+
+def test_combining_lead_and_non_splittable_masks():
+    assert int(BYTE_IS_COMBINING_LEAD.sum()) == 2
+    assert bool(BYTE_IS_COMBINING_LEAD[0xCC])
+    assert bool(BYTE_IS_COMBINING_LEAD[0xCD])
+    assert not bool(BYTE_IS_COMBINING_LEAD[0xC3])
+    np.testing.assert_array_equal(BYTE_IS_NON_SPLITTABLE, BYTE_IS_CONTINUATION | BYTE_IS_COMBINING_LEAD)
+    assert int(BYTE_IS_NON_SPLITTABLE.sum()) == 66
+    assert byte_to_du_info(204)["is_combining_lead"] is True
+    assert byte_to_du_info(205)["is_combining_lead"] is True
+    assert byte_to_du_info(0x41)["is_combining_lead"] is False

@@ -100,19 +100,20 @@ Exécution complète en **`666,81 s` (`11 min 07 s`)** sur **Tesla T4**, `80,1 M
 ## Démarrage rapide (local CPU & Kaggle T4)
 
 ```bash
-# Tests unitaires (isomorphisme UTF-8/Fâ, causalité autograd grad_futur == 0, Cross-Attention pooling, métriques BPB)
+# Tests unitaires (isomorphisme UTF-8/Fa, garde-fou tons combinants, causalite autograd, metriques BPB)
 pytest tests/ -v
 
-# Smoke test local complet v0.3 (Cross-Attention BLT sur corpus synthétique offline, 6 runs avec M0_BPE_TimeMatched)
-python -m gbebyte.train_benchmark --quick --pooling-mode cross_attn --unpool-k 4 --device cpu --out-dir results_quick
+# Smoke test local Phase 2B v0.4 (Fongbe + Yoruba + Francais hors-ligne, 7 runs dont M0_BPE_FR_Transfer et TimeMatched)
+python -m gbebyte.train_benchmark --quick --task african_trilingual --time-match-bpe --device cpu --out-dir results_quick_african
 
-# Protocole consolide v0.3 sur GPU Kaggle Tesla T4 (Cross-Attention Patch Pooling style BLT + iso-params Option A + seq_len=1024)
-python -m gbebyte.train_benchmark --target-mb 100 --max-bytes-seen 48000000 --seq-len 1024 --batch-size 8 --grad-accum 2 --pooling-mode cross_attn --unpool-k 4 --local-window 32 --boundary-dropout 0.15 --time-match-bpe --device cuda --out-dir results_gbebyte_v3 --zip-path results_gbebyte_v3.zip
+# Protocole Phase 2B v0.4 sur GPU Kaggle Tesla T4 (datasets officiels fineweb-2 + wikipedia + masakhanews, pooling=mean v0.2)
+python -m gbebyte.train_benchmark --task african_trilingual --target-fr-mb 24 --target-yo-mb 24 --target-fon-mb 12 --max-bytes-seen 48000000 --seq-len 1024 --batch-size 8 --grad-accum 2 --pooling-mode mean --local-window 32 --boundary-dropout 0.15 --time-match-bpe --device cuda --out-dir results_gbebyte_v4_african --zip-path results_gbebyte_v4_african.zip
 ```
 
 ### Exécution sur Kaggle
 
-- **Dépôt public :** importez `kaggle/gbebyte_french_ablation_v3.ipynb` (`v0.3` avec Cross-Attention Patch Pooling style BLT), ou `v2.ipynb` / `v1.ipynb`, activez **GPU T4 x1** et **Internet**, puis lancez *Run All* (aucun token requis).
+- **Phase 2B Africain (Fongbè + Yoruba + Français) :** importez `kaggle/gbebyte_african_trilingual_v4.ipynb` (`v0.4.0`, mode optimal `pooling=mean` + garde-fou tons combinants `0xCC`/`0xCD`, sources ouvertes `HuggingFaceFW/fineweb-2`, `wikimedia/wikipedia`, `masakhane/masakhanews`), activez **GPU T4 x1** et **Internet**, puis lancez *Run All*.
+- **Ablations Français antérieures :** `kaggle/gbebyte_french_ablation_v2.ipynb` (référence optimale 14M `mean`), `v3.ipynb` (`cross_attn`), ou `v1.ipynb`.
 - **Si vous basculez le dépôt en privé :** ajoutez un token GitHub en lecture seule sous le secret Kaggle **`GITHUB_TOKEN`** (*Add-ons -> Secrets*), le notebook le lira puis nettoiera aussitôt `.git/config`.
 
 ---

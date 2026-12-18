@@ -2,8 +2,10 @@
 
 from gbebyte.utf8_fa import (
     BYTE_FA_VEC,
+    BYTE_IS_COMBINING_LEAD,
     BYTE_IS_CONTINUATION,
     BYTE_IS_MULTIBYTE_START,
+    BYTE_IS_NON_SPLITTABLE,
     BYTE_IS_SEPARATOR,
     BYTE_LEFT_IDX,
     BYTE_LEFT_VEC,
@@ -16,7 +18,7 @@ from gbebyte.utf8_fa import (
 )
 from gbebyte.model import GbeByteConfig, GbeByteSLM
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "__version__",
@@ -28,6 +30,8 @@ __all__ = [
     "BYTE_FA_VEC",
     "BYTE_IS_CONTINUATION",
     "BYTE_IS_MULTIBYTE_START",
+    "BYTE_IS_COMBINING_LEAD",
+    "BYTE_IS_NON_SPLITTABLE",
     "BYTE_IS_SEPARATOR",
     "text_to_bytes",
     "bytes_to_text",

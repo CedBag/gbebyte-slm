@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gbebyte"
-version = "0.3.0"
+version = "0.4.0"
 description = "GbeByte (gbebyte-slm): Tokenizer-free Small Language Model grounded in the UTF-8 <-> Matrice-256 (Fa) binary isomorphism"
 readme = "README.md"
 requires-python = ">=3.10"

@@ -1,4 +1,4 @@
-"""Pipeline reproductible d'ablation Francais (M0_BPE vs M1 vs M2 vs M3A vs M3B)."""
+"""Pipeline reproductible d'ablation Francais et Trilingue Africain (FR / Yoruba / Fongbe)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import math
 import time
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import torch
@@ -20,14 +20,17 @@ from gbebyte.data import (
     BPEChunkDataset,
     ByteChunkDataset,
     encode_bin_with_bpe,
+    prepare_african_trilingual_corpus,
     prepare_french_corpus,
     prepare_synthetic_french_corpus,
+    prepare_synthetic_trilingual_corpus,
     train_bpe_tokenizer,
 )
 from gbebyte.metrics import (
     compute_bpb_from_ce,
     compute_byte_accent_metrics,
     inject_french_typo_noise,
+    inject_multilingual_typo_noise,
 )
 from gbebyte.model import GbeByteConfig, GbeByteSLM, build_ablation_config
 from gbebyte.utf8_fa import bytes_to_text, text_to_bytes
@@ -137,9 +140,10 @@ def _evaluate_noise_bpb(
     seq_len: int,
     device: torch.device,
     tokenizer: Any | None = None,
+    noise_fn: Callable[[str, float, int], str] = inject_french_typo_noise,
 ) -> float:
     model.eval()
-    noisy_text = inject_french_typo_noise(test_text, noise_rate=noise_rate, seed=42)
+    noisy_text = noise_fn(test_text, noise_rate, 42)
     noisy_bytes = noisy_text.encode("utf-8", errors="ignore")
     n_utf8_bytes = len(noisy_bytes)
     if n_utf8_bytes < 64:
@@ -190,6 +194,9 @@ def _train_single_model(
     grad_accum: int = 1,
     eval_seq_len: int = 512,
     max_wall_seconds: float | None = None,
+    extra_test_loaders: dict[str, tuple[DataLoader, float]] | None = None,
+    gen_prompts: list[tuple[str, str]] | None = None,
+    noise_fn: Callable[[str, float, int], str] = inject_french_typo_noise,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
     model = GbeByteSLM(cfg).to(device)
     params = model.count_parameters()
@@ -264,21 +271,60 @@ def _train_single_model(
     train_s = time.perf_counter() - t_start
     peak_vram = float(torch.cuda.max_memory_allocated(device) / (1024**2)) if device.type == "cuda" else 0.0
 
+    prompts = gen_prompts if gen_prompts is not None else [("FR", "La recherche scientifique")]
+    gen_chunks: list[str] = []
     if arch_type == "bpe":
         test_m = _evaluate_bpe_split(model, test_loader, device, bytes_per_token, max_batches=80)
-        prompt_ids = torch.tensor([tokenizer.encode("La recherche scientifique").ids[:8]], dtype=torch.long, device=device)
-        gen_ids = model.generate(prompt_ids, max_new_tokens=24, temperature=0.8, top_k=30)
-        gen_text = tokenizer.decode(gen_ids[0].tolist())
+        for tag, ptxt in prompts:
+            pids = tokenizer.encode(ptxt).ids[:12]
+            if not pids:
+                pids = [0]
+            prompt_ids = torch.tensor([pids], dtype=torch.long, device=device)
+            gen_ids = model.generate(prompt_ids, max_new_tokens=20, temperature=0.8, top_k=30)
+            decoded = tokenizer.decode(gen_ids[0].tolist()).replace("\n", " ")[:120]
+            gen_chunks.append(f"[{tag}] {decoded}" if len(prompts) > 1 else decoded)
     else:
         test_m = _evaluate_byte_split(model, test_loader, device, max_batches=80)
-        prompt_ids = torch.tensor([text_to_bytes("La recherche scientifique")], dtype=torch.long, device=device)
-        gen_ids = model.generate(prompt_ids, max_new_tokens=64, temperature=0.8, top_k=40)
-        gen_text = bytes_to_text(gen_ids[0].tolist())
+        for tag, ptxt in prompts:
+            prompt_ids = torch.tensor([text_to_bytes(ptxt)], dtype=torch.long, device=device)
+            gen_ids = model.generate(prompt_ids, max_new_tokens=56, temperature=0.8, top_k=40)
+            decoded = bytes_to_text(gen_ids[0].tolist()).replace("\n", " ")[:120]
+            gen_chunks.append(f"[{tag}] {decoded}" if len(prompts) > 1 else decoded)
+    gen_text = " | ".join(gen_chunks)
 
-    noise5 = _evaluate_noise_bpb(model, test_sample_text, 0.05, eval_seq_len, device, tokenizer=tokenizer if arch_type == "bpe" else None)
-    noise10 = _evaluate_noise_bpb(model, test_sample_text, 0.10, eval_seq_len, device, tokenizer=tokenizer if arch_type == "bpe" else None)
+    per_lang_bpbs: dict[str, float] = {}
+    if extra_test_loaders:
+        for lang_key, (lang_loader, lang_bpt) in extra_test_loaders.items():
+            if arch_type == "bpe":
+                lm = _evaluate_bpe_split(model, lang_loader, device, lang_bpt, max_batches=80)
+            else:
+                lm = _evaluate_byte_split(model, lang_loader, device, max_batches=80)
+            per_lang_bpbs[lang_key] = lm["bpb"]
 
-    summary = {
+    noise5 = _evaluate_noise_bpb(
+        model,
+        test_sample_text,
+        0.05,
+        eval_seq_len,
+        device,
+        tokenizer=tokenizer if arch_type == "bpe" else None,
+        noise_fn=noise_fn,
+    )
+    noise10 = _evaluate_noise_bpb(
+        model,
+        test_sample_text,
+        0.10,
+        eval_seq_len,
+        device,
+        tokenizer=tokenizer if arch_type == "bpe" else None,
+        noise_fn=noise_fn,
+    )
+
+    final_test_bpb = (
+        float(np.mean(list(per_lang_bpbs.values()))) if per_lang_bpbs else test_m["bpb"]
+    )
+
+    summary: dict[str, Any] = {
         "model": model_name,
         "arch_type": arch_type,
         "total_params": params["total_params"],
@@ -288,15 +334,27 @@ def _train_single_model(
         "peak_vram_mb": round(peak_vram, 1),
         "compression_ratio": round(test_m["compression_ratio"], 3),
         "val_bpb": round(curves[-1]["val_bpb"], 4),
-        "test_bpb": round(test_m["bpb"], 4),
-        "ascii_bpb": round(test_m["ascii_bpb"], 4) if not math.isnan(test_m["ascii_bpb"]) else "nan",
-        "accented_byte_bpb": round(test_m["accented_byte_bpb"], 4) if not math.isnan(test_m["accented_byte_bpb"]) else "nan",
-        "continuation_bpb": round(test_m["continuation_bpb"], 4) if not math.isnan(test_m["continuation_bpb"]) else "nan",
-        "noise_5pct_bpb": round(noise5, 4) if not math.isnan(noise5) else "nan",
-        "noise_10pct_bpb": round(noise10, 4) if not math.isnan(noise10) else "nan",
-        "throughput_bytes_per_s": round(test_m["throughput_bytes_per_s"], 1),
+        "test_bpb": round(final_test_bpb, 4),
     }
-    return summary, curves, gen_text.replace("\n", " ")[:180]
+    if per_lang_bpbs:
+        for lang_key in ("fr", "yo", "fon"):
+            if lang_key in per_lang_bpbs:
+                summary[f"test_{lang_key}_bpb"] = round(per_lang_bpbs[lang_key], 4)
+    summary.update(
+        {
+            "ascii_bpb": round(test_m["ascii_bpb"], 4) if not math.isnan(test_m["ascii_bpb"]) else "nan",
+            "accented_byte_bpb": (
+                round(test_m["accented_byte_bpb"], 4) if not math.isnan(test_m["accented_byte_bpb"]) else "nan"
+            ),
+            "continuation_bpb": (
+                round(test_m["continuation_bpb"], 4) if not math.isnan(test_m["continuation_bpb"]) else "nan"
+            ),
+            "noise_5pct_bpb": round(noise5, 4) if not math.isnan(noise5) else "nan",
+            "noise_10pct_bpb": round(noise10, 4) if not math.isnan(noise10) else "nan",
+            "throughput_bytes_per_s": round(test_m["throughput_bytes_per_s"], 1),
+        }
+    )
+    return summary, curves, gen_text.replace("\n", " ")[:360]
 
 
 def _save_plots(results: list[dict[str, Any]], out_dir: Path) -> None:
@@ -308,29 +366,45 @@ def _save_plots(results: list[dict[str, Any]], out_dir: Path) -> None:
     names = [r["model"] for r in results]
     x = np.arange(len(names))
 
-    # Figure 1 : Test BPB propre vs Bruit 5% et 10%
-    fig, ax = plt.subplots(figsize=(10, 5))
-    w = 0.25
-    clean = [float(r["test_bpb"]) for r in results]
-    n5 = [float(r["noise_5pct_bpb"]) if r["noise_5pct_bpb"] != "nan" else 0.0 for r in results]
-    n10 = [float(r["noise_10pct_bpb"]) if r["noise_10pct_bpb"] != "nan" else 0.0 for r in results]
-    ax.bar(x - w, clean, width=w, label="Test propre (BPB)")
-    ax.bar(x, n5, width=w, label="Bruit 5% (BPB)")
-    ax.bar(x + w, n10, width=w, label="Bruit 10% (BPB)")
+    # Figure 1 : Test BPB par langue (trilingue) ou Test propre vs Bruit 5%/10% (francais)
+    fig, ax = plt.subplots(figsize=(11, 5.2))
+    if "test_fr_bpb" in results[0]:
+        w = 0.19
+        fr_v = [float(r["test_fr_bpb"]) for r in results]
+        yo_v = [float(r["test_yo_bpb"]) for r in results]
+        fon_v = [float(r["test_fon_bpb"]) for r in results]
+        mac_v = [float(r["test_bpb"]) for r in results]
+        ax.bar(x - 1.5 * w, fr_v, width=w, label="Francais (BPB)")
+        ax.bar(x - 0.5 * w, yo_v, width=w, label="Yoruba (BPB)")
+        ax.bar(x + 0.5 * w, fon_v, width=w, label="Fongbe (BPB)")
+        ax.bar(x + 1.5 * w, mac_v, width=w, label="Macro 3 langues (BPB)")
+        ymax = max(fr_v + yo_v + fon_v + mac_v)
+        if ymax > 0:
+            ax.set_ylim(0, ymax * 1.25)
+        ax.set_title("Ablation Trilingue (FR / Yoruba / Fongbe) : Bits-Per-Byte par langue")
+    else:
+        w = 0.25
+        clean = [float(r["test_bpb"]) for r in results]
+        n5 = [float(r["noise_5pct_bpb"]) if r["noise_5pct_bpb"] != "nan" else 0.0 for r in results]
+        n10 = [float(r["noise_10pct_bpb"]) if r["noise_10pct_bpb"] != "nan" else 0.0 for r in results]
+        ax.bar(x - w, clean, width=w, label="Test propre (BPB)")
+        ax.bar(x, n5, width=w, label="Bruit 5% (BPB)")
+        ax.bar(x + w, n10, width=w, label="Bruit 10% (BPB)")
+        if n10 and max(n10) > 0:
+            ax.set_ylim(0, max(n10) * 1.25)
+        ax.set_title("Ablation Francais : Compression BPB et robustesse aux coquilles")
+
     ax.set_xticks(x)
-    ax.set_xticklabels(names, rotation=15, ha="right")
+    ax.set_xticklabels(names, rotation=20, ha="right")
     ax.set_ylabel("Bits-Per-Byte (plus bas = meilleur)")
-    ax.set_title("Ablation Francais : Compression BPB et robustesse aux coquilles")
-    if n10 and max(n10) > 0:
-        ax.set_ylim(0, max(n10) * 1.25)
-    ax.legend()
+    ax.legend(ncol=2 if "test_fr_bpb" in results[0] else 1)
     ax.grid(axis="y", linestyle=":", alpha=0.5)
     fig.tight_layout()
     fig.savefig(out_dir / "fig1_bpb_and_noise.png", dpi=150)
     plt.close(fig)
 
-    # Figure 2 : Debit (octets/s) et compression
-    fig2, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.8))
+    # Figure 2 : Debit (octets/s) et fidelite UTF-8
+    fig2, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5.0))
     tps = [float(r["throughput_bytes_per_s"]) for r in results]
     ax1.bar(x, tps, color="#2563eb")
     ax1.set_xticks(x)
@@ -359,8 +433,22 @@ def _save_plots(results: list[dict[str, Any]], out_dir: Path) -> None:
     plt.close(fig2)
 
 
+def _make_loader(
+    ds: Any, batch_size: int, pin: bool, shuffle: bool = False
+) -> DataLoader:
+    return DataLoader(ds, batch_size=batch_size, shuffle=shuffle, drop_last=False, pin_memory=pin)
+
+
+def _safe_seq_len_for_file(path: Path, target_seq: int, is_npy: bool) -> int:
+    if is_npy:
+        n_items = int(len(np.load(str(path), mmap_mode="r")))
+    else:
+        n_items = int(path.stat().st_size)
+    return min(target_seq, max(8, n_items - 2))
+
+
 def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
-    """Execute le banc d'essai complet (ou --quick) et exporte CSV, PNG, Markdown et ZIP."""
+    """Execute le banc d'essai complet (french ou african_trilingual) et exporte CSV, PNG, MD, ZIP."""
     _set_seed(args.seed)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -371,14 +459,31 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     else:
         device = torch.device(args.device)
 
+    task = str(args.task)
+    is_trilingual = task == "african_trilingual"
+
     if args.quick:
-        corpus_stats = prepare_synthetic_french_corpus(data_dir, target_mb=0.18, seed=args.seed)
+        if is_trilingual:
+            corpus_stats = prepare_synthetic_trilingual_corpus(data_dir, target_mb=0.24, seed=args.seed)
+        else:
+            corpus_stats = prepare_synthetic_french_corpus(data_dir, target_mb=0.18, seed=args.seed)
         d_model, n_layers, n_heads, d_ff = 64, 2, 4, 128
         seq_len, batch_size, grad_accum, vocab_size, max_bytes_seen = 128, 4, 2, 512, 24_576
         iso_params = bool(args.iso_params)
         time_match_bpe = True
     else:
-        corpus_stats = prepare_french_corpus(data_dir, target_mb=args.target_mb, mix_fineweb=not args.wiki_only, seed=args.seed)
+        if is_trilingual:
+            corpus_stats = prepare_african_trilingual_corpus(
+                data_dir,
+                target_fr_mb=args.target_fr_mb,
+                target_yo_mb=args.target_yo_mb,
+                target_fon_mb=args.target_fon_mb,
+                seed=args.seed,
+            )
+        else:
+            corpus_stats = prepare_french_corpus(
+                data_dir, target_mb=args.target_mb, mix_fineweb=not args.wiki_only, seed=args.seed
+            )
         d_model, n_layers, n_heads, d_ff = args.d_model, args.n_layers, args.n_heads, args.d_ff
         seq_len, batch_size, grad_accum, vocab_size, max_bytes_seen = (
             args.seq_len,
@@ -390,70 +495,152 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         iso_params = bool(args.iso_params)
         time_match_bpe = bool(args.time_match_bpe)
 
-    tok = train_bpe_tokenizer(data_dir / "train.bin", data_dir / "bpe_tok.json", vocab_size=vocab_size)
-    bpe_train_ids, train_raw_bytes = encode_bin_with_bpe(data_dir / "train.bin", tok, data_dir / "train_bpe.npy")
-    encode_bin_with_bpe(data_dir / "val.bin", tok, data_dir / "val_bpe.npy")
-    encode_bin_with_bpe(data_dir / "test.bin", tok, data_dir / "test_bpe.npy")
-    bytes_per_token = float(train_raw_bytes) / float(max(1, len(bpe_train_ids)))
-
-    test_raw = (data_dir / "test.bin").read_bytes()
-    test_sample_text = test_raw[: min(len(test_raw), 120_000)].decode("utf-8", errors="ignore")
-
-    byte_train_ds = ByteChunkDataset(data_dir / "train.bin", seq_len=seq_len)
-    byte_val_ds = ByteChunkDataset(data_dir / "val.bin", seq_len=seq_len)
-    byte_test_ds = ByteChunkDataset(data_dir / "test.bin", seq_len=seq_len)
-
-    bpe_seq = max(32, int(round(seq_len / max(1.2, bytes_per_token))))
-    bpe_train_ds = BPEChunkDataset(data_dir / "train_bpe.npy", seq_len=bpe_seq)
-    bpe_val_ds = BPEChunkDataset(data_dir / "val_bpe.npy", seq_len=bpe_seq)
-    bpe_test_ds = BPEChunkDataset(data_dir / "test_bpe.npy", seq_len=bpe_seq)
-
     pin = device.type == "cuda"
-    byte_train_loader = DataLoader(byte_train_ds, batch_size=batch_size, shuffle=True, drop_last=False, pin_memory=pin)
-    byte_val_loader = DataLoader(byte_val_ds, batch_size=batch_size, shuffle=False, drop_last=False, pin_memory=pin)
-    byte_test_loader = DataLoader(byte_test_ds, batch_size=batch_size, shuffle=False, drop_last=False, pin_memory=pin)
+    byte_train_loader = _make_loader(ByteChunkDataset(data_dir / "train.bin", seq_len=seq_len), batch_size, pin, shuffle=True)
+    byte_val_loader = _make_loader(
+        ByteChunkDataset(data_dir / "val.bin", seq_len=_safe_seq_len_for_file(data_dir / "val.bin", seq_len, False)),
+        batch_size,
+        pin,
+    )
+    byte_test_loader = _make_loader(
+        ByteChunkDataset(data_dir / "test.bin", seq_len=_safe_seq_len_for_file(data_dir / "test.bin", seq_len, False)),
+        batch_size,
+        pin,
+    )
 
-    bpe_train_loader = DataLoader(bpe_train_ds, batch_size=batch_size, shuffle=True, drop_last=False, pin_memory=pin)
-    bpe_val_loader = DataLoader(bpe_val_ds, batch_size=batch_size, shuffle=False, drop_last=False, pin_memory=pin)
-    bpe_test_loader = DataLoader(bpe_test_ds, batch_size=batch_size, shuffle=False, drop_last=False, pin_memory=pin)
+    byte_extra_tests: dict[str, tuple[DataLoader, float]] | None = None
+    gen_prompts: list[tuple[str, str]] | None = None
+    noise_fn = inject_multilingual_typo_noise if is_trilingual else inject_french_typo_noise
+
+    if is_trilingual:
+        gen_prompts = [
+            ("FR", "La recherche scientifique"),
+            ("YO", "Ìmọ̀ sáyẹ́ǹsì àti"),
+            ("FON", "Nǔkplɔ́nmɛ ɖò Benɛɛto"),
+        ]
+        byte_extra_tests = {}
+        sample_parts: list[str] = []
+        for lk in ("fr", "yo", "fon"):
+            p_bin = data_dir / f"test_{lk}.bin"
+            ls = _safe_seq_len_for_file(p_bin, seq_len, False)
+            byte_extra_tests[lk] = (_make_loader(ByteChunkDataset(p_bin, seq_len=ls), batch_size, pin), 1.0)
+            raw_lk = p_bin.read_bytes()
+            sample_parts.append(raw_lk[: min(len(raw_lk), 30_000)].decode("utf-8", errors="ignore"))
+        test_sample_text = "\n\n".join(sample_parts)
+    else:
+        test_raw = (data_dir / "test.bin").read_bytes()
+        test_sample_text = test_raw[: min(len(test_raw), 120_000)].decode("utf-8", errors="ignore")
+
+    def _prepare_bpe_bundle(tag: str, train_tok_src: Path) -> dict[str, Any]:
+        tok = train_bpe_tokenizer(train_tok_src, data_dir / f"bpe_{tag}_tok.json", vocab_size=vocab_size)
+        tr_npy = data_dir / f"train_bpe_{tag}.npy"
+        va_npy = data_dir / f"val_bpe_{tag}.npy"
+        te_npy = data_dir / f"test_bpe_{tag}.npy"
+        tr_ids, tr_bytes = encode_bin_with_bpe(data_dir / "train.bin", tok, tr_npy)
+        encode_bin_with_bpe(data_dir / "val.bin", tok, va_npy)
+        encode_bin_with_bpe(data_dir / "test.bin", tok, te_npy)
+        bpt_train = float(tr_bytes) / float(max(1, len(tr_ids)))
+        bpe_seq = max(24, int(round(seq_len / max(1.2, bpt_train))))
+        bpe_seq = _safe_seq_len_for_file(tr_npy, bpe_seq, True)
+
+        bundle: dict[str, Any] = {
+            "tok": tok,
+            "bpt_train": bpt_train,
+            "bpe_seq": bpe_seq,
+            "train_loader": _make_loader(BPEChunkDataset(tr_npy, seq_len=bpe_seq), batch_size, pin, shuffle=True),
+            "val_loader": _make_loader(
+                BPEChunkDataset(va_npy, seq_len=_safe_seq_len_for_file(va_npy, bpe_seq, True)), batch_size, pin
+            ),
+            "test_loader": _make_loader(
+                BPEChunkDataset(te_npy, seq_len=_safe_seq_len_for_file(te_npy, bpe_seq, True)), batch_size, pin
+            ),
+            "fertility": {"train": round(bpt_train, 4)},
+            "extra_tests": None,
+        }
+        if is_trilingual:
+            extra_bpe: dict[str, tuple[DataLoader, float]] = {}
+            for lk in ("fr", "yo", "fon"):
+                l_npy = data_dir / f"test_{lk}_bpe_{tag}.npy"
+                l_ids, l_bytes = encode_bin_with_bpe(data_dir / f"test_{lk}.bin", tok, l_npy)
+                bpt_l = float(l_bytes) / float(max(1, len(l_ids)))
+                l_seq = max(16, min(bpe_seq, int(round(seq_len / max(1.1, bpt_l)))))
+                l_seq = _safe_seq_len_for_file(l_npy, l_seq, True)
+                extra_bpe[lk] = (_make_loader(BPEChunkDataset(l_npy, seq_len=l_seq), batch_size, pin), bpt_l)
+                bundle["fertility"][f"test_{lk}"] = round(bpt_l, 4)
+            bundle["extra_tests"] = extra_bpe
+        return bundle
+
+    bpe_bundles: dict[str, Any] = {}
+    bpe_fertility_meta: dict[str, Any] = {}
+    if is_trilingual:
+        bpe_bundles["fr_transfer"] = _prepare_bpe_bundle("fr_transfer", data_dir / "train_fr.bin")
+        bpe_bundles["trilingual"] = _prepare_bpe_bundle("trilingual", data_dir / "train.bin")
+        bpe_fertility_meta = {k: v["fertility"] for k, v in bpe_bundles.items()}
+        bytes_per_token = float(bpe_bundles["trilingual"]["bpt_train"])
+        run_plan = [
+            ("M0_BPE_FR_Transfer", "bpe", "fr_transfer"),
+            ("M0_BPE_Trilingual", "bpe", "trilingual"),
+            ("M1_Byte_Naive", "byte_naive", None),
+            ("M2_Byte_Patch_Flat", "byte_patch_flat", None),
+            ("M3A_FaByte_Det", "fabyte_det", None),
+            ("M3B_FaByte_Learned", "fabyte_learned", None),
+        ]
+    else:
+        bpe_bundles["default"] = _prepare_bpe_bundle("default", data_dir / "train.bin")
+        bpe_fertility_meta = {"default": bpe_bundles["default"]["fertility"]}
+        bytes_per_token = float(bpe_bundles["default"]["bpt_train"])
+        run_plan = [(m_name, a_type, "default" if a_type == "bpe" else None) for m_name, a_type in MODEL_SPECS]
 
     results: list[dict[str, Any]] = []
     all_curves: list[dict[str, Any]] = []
     generations: dict[str, str] = {}
 
     t_all = time.perf_counter()
-    m0_steps = 8
-    m0_seconds = 1.0
+    tm_bundle_key = "trilingual" if is_trilingual else "default"
+    tm_model_name = "M0_BPE_Tri_TimeMatched" if is_trilingual else "M0_BPE_TimeMatched"
+    tm_ref_steps = 8
+    tm_ref_seconds = 1.0
     m3a_seconds = 1.0
 
-    for model_name, arch_type in MODEL_SPECS:
+    for model_name, arch_type, bundle_key in run_plan:
         _set_seed(args.seed)
+        if arch_type == "bpe":
+            assert bundle_key is not None
+            b = bpe_bundles[bundle_key]
+            tok = b["tok"]
+            bpt = float(b["bpt_train"])
+            e_seq = int(b["bpe_seq"])
+            tr_l, va_l, te_l = b["train_loader"], b["val_loader"], b["test_loader"]
+            ex_tests = b["extra_tests"]
+            cfg_vocab = tok.get_vocab_size()
+            cfg_max_seq = max(2048, e_seq * 2)
+            steps = max(8, int(round(max_bytes_seen / max(1.0, grad_accum * batch_size * e_seq * bpt))))
+            if bundle_key == tm_bundle_key:
+                tm_ref_steps = steps
+        else:
+            tok = None
+            bpt = 1.0
+            e_seq = seq_len
+            tr_l, va_l, te_l = byte_train_loader, byte_val_loader, byte_test_loader
+            ex_tests = byte_extra_tests
+            cfg_vocab = 256
+            cfg_max_seq = max(2048, seq_len * 2)
+            steps = max(8, int(round(max_bytes_seen / float(grad_accum * batch_size * seq_len))))
+
         cfg = build_ablation_config(
             arch_type=arch_type,
-            vocab_size=tok.get_vocab_size(),
+            vocab_size=cfg_vocab,
             d_model=d_model,
             n_layers=n_layers,
             n_heads=n_heads,
             d_ff=d_ff,
-            max_seq_len=max(2048, seq_len * 2),
+            max_seq_len=cfg_max_seq,
             local_window_size=args.local_window,
             boundary_dropout=args.boundary_dropout,
             pooling_mode=args.pooling_mode,
             unpool_k=args.unpool_k,
             iso_params=iso_params,
         )
-        if arch_type == "bpe":
-            steps = max(8, int(round(max_bytes_seen / max(1.0, grad_accum * batch_size * bpe_seq * bytes_per_token))))
-            m0_steps = steps
-            tr_l, va_l, te_l = bpe_train_loader, bpe_val_loader, bpe_test_loader
-            bpt = bytes_per_token
-            e_seq = bpe_seq
-        else:
-            steps = max(8, int(round(max_bytes_seen / float(grad_accum * batch_size * seq_len))))
-            tr_l, va_l, te_l = byte_train_loader, byte_val_loader, byte_test_loader
-            bpt = 1.0
-            e_seq = seq_len
-
         summary, curves, gen_sample = _train_single_model(
             model_name=model_name,
             arch_type=arch_type,
@@ -469,9 +656,12 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             bytes_per_token=bpt,
             grad_accum=grad_accum,
             eval_seq_len=e_seq,
+            extra_test_loaders=ex_tests,
+            gen_prompts=gen_prompts,
+            noise_fn=noise_fn,
         )
-        if model_name == "M0_BPE_Baseline":
-            m0_seconds = float(summary["train_seconds"])
+        if bundle_key == tm_bundle_key:
+            tm_ref_seconds = float(summary["train_seconds"])
         elif model_name == "M3A_FaByte_Det":
             m3a_seconds = float(summary["train_seconds"])
 
@@ -481,6 +671,10 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
         if time_match_bpe and model_name == "M3A_FaByte_Det":
             _set_seed(args.seed)
+            b = bpe_bundles[tm_bundle_key]
+            tok = b["tok"]
+            bpt = float(b["bpt_train"])
+            e_seq = int(b["bpe_seq"])
             tm_cfg = build_ablation_config(
                 arch_type="bpe",
                 vocab_size=tok.get_vocab_size(),
@@ -488,44 +682,49 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 n_layers=n_layers,
                 n_heads=n_heads,
                 d_ff=d_ff,
-                max_seq_len=max(2048, bpe_seq * 2),
+                max_seq_len=max(2048, e_seq * 2),
                 local_window_size=args.local_window,
                 boundary_dropout=args.boundary_dropout,
                 pooling_mode=args.pooling_mode,
                 unpool_k=args.unpool_k,
                 iso_params=iso_params,
             )
-            est_steps = max(m0_steps, int(round(m0_steps * (m3a_seconds / max(m0_seconds, 0.05)) * 1.25)))
+            est_steps = max(tm_ref_steps, int(round(tm_ref_steps * (m3a_seconds / max(tm_ref_seconds, 0.05)) * 1.25)))
             tm_summary, tm_curves, tm_gen = _train_single_model(
-                model_name="M0_BPE_TimeMatched",
+                model_name=tm_model_name,
                 arch_type="bpe",
-                train_loader=bpe_train_loader,
-                val_loader=bpe_val_loader,
-                test_loader=bpe_test_loader,
+                train_loader=b["train_loader"],
+                val_loader=b["val_loader"],
+                test_loader=b["test_loader"],
                 test_sample_text=test_sample_text,
                 cfg=tm_cfg,
                 max_steps=est_steps,
                 lr=args.lr,
                 device=device,
                 tokenizer=tok,
-                bytes_per_token=bytes_per_token,
+                bytes_per_token=bpt,
                 grad_accum=grad_accum,
-                eval_seq_len=bpe_seq,
+                eval_seq_len=e_seq,
                 max_wall_seconds=m3a_seconds,
+                extra_test_loaders=b["extra_tests"],
+                gen_prompts=gen_prompts,
+                noise_fn=noise_fn,
             )
             results.append(tm_summary)
             all_curves.extend(tm_curves)
-            generations["M0_BPE_TimeMatched"] = tm_gen
+            generations[tm_model_name] = tm_gen
 
     total_seconds = round(time.perf_counter() - t_all, 2)
     meta = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "version": "0.3.0",
+        "version": "0.4.0",
+        "task": task,
         "device": str(device),
         "gpu_name": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
         "quick_mode": bool(args.quick),
         "corpus": corpus_stats,
         "bytes_per_bpe_token": round(bytes_per_token, 4),
+        "bpe_fertility": bpe_fertility_meta,
         "d_model": d_model,
         "n_layers": n_layers,
         "seq_len": seq_len,
@@ -554,23 +753,43 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
     _save_plots(results, out_dir)
 
+    title_tag = "Trilingue Africain FR/YO/FON" if is_trilingual else "Francais sans tokeniseur"
     lines = [
-        f"# Rapport d'ablation GbeByte v0.3 (Francais sans tokeniseur - pooling={args.pooling_mode}, unpool_k={args.unpool_k})",
+        f"# Rapport d'ablation GbeByte v0.4 ({title_tag} - pooling={args.pooling_mode})",
         "",
         f"- Date : {meta['timestamp']} | Device : {meta['gpu_name']} | Duree : {total_seconds} s",
         f"- Corpus : {corpus_stats.get('source')} (Train: {corpus_stats.get('train_bytes')} octets, Val: {corpus_stats.get('val_bytes')}, Test: {corpus_stats.get('test_bytes')})",
         f"- Configuration : seq_len={seq_len}, batch={batch_size}x{grad_accum}, iso_params={iso_params}, pooling={args.pooling_mode}, unpool_k={args.unpool_k}, window={args.local_window}, boundary_dropout={args.boundary_dropout}",
-        f"- Ratio moyen BPE : {bytes_per_token:.3f} octets UTF-8 / token",
+        f"- Fertilite BPE : {json.dumps(bpe_fertility_meta)}",
         "",
-        "| Modele | Params Total | Hors Emb. | Compression | Val BPB | Test BPB | Accent BPB | Continuation BPB | Bruit 5% BPB | Bruit 10% BPB | Octets/s | Temps (s) | VRAM (Mo) |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
-    for r in results:
-        lines.append(
-            f"| {r['model']} | {r['total_params']} | {r['non_emb_params']} | {r['compression_ratio']} | "
-            f"{r['val_bpb']} | {r['test_bpb']} | {r['accented_byte_bpb']} | {r['continuation_bpb']} | {r['noise_5pct_bpb']} | "
-            f"{r['noise_10pct_bpb']} | {r['throughput_bytes_per_s']} | {r['train_seconds']} | {r['peak_vram_mb']} |"
+    if is_trilingual:
+        lines.extend(
+            [
+                "| Modele | Params Total | Hors Emb. | Comp. | Val BPB | Macro BPB | FR BPB | YO BPB | FON BPB | Accent BPB | Cont. BPB | Bruit 5% BPB | Octets/s | Temps (s) | VRAM (Mo) |",
+                "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+            ]
         )
+        for r in results:
+            lines.append(
+                f"| {r['model']} | {r['total_params']} | {r['non_emb_params']} | {r['compression_ratio']} | "
+                f"{r['val_bpb']} | {r['test_bpb']} | {r['test_fr_bpb']} | {r['test_yo_bpb']} | {r['test_fon_bpb']} | "
+                f"{r['accented_byte_bpb']} | {r['continuation_bpb']} | {r['noise_5pct_bpb']} | "
+                f"{r['throughput_bytes_per_s']} | {r['train_seconds']} | {r['peak_vram_mb']} |"
+            )
+    else:
+        lines.extend(
+            [
+                "| Modele | Params Total | Hors Emb. | Compression | Val BPB | Test BPB | Accent BPB | Continuation BPB | Bruit 5% BPB | Bruit 10% BPB | Octets/s | Temps (s) | VRAM (Mo) |",
+                "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+            ]
+        )
+        for r in results:
+            lines.append(
+                f"| {r['model']} | {r['total_params']} | {r['non_emb_params']} | {r['compression_ratio']} | "
+                f"{r['val_bpb']} | {r['test_bpb']} | {r['accented_byte_bpb']} | {r['continuation_bpb']} | {r['noise_5pct_bpb']} | "
+                f"{r['noise_10pct_bpb']} | {r['throughput_bytes_per_s']} | {r['train_seconds']} | {r['peak_vram_mb']} |"
+            )
     lines.extend(["", "## Echantillons de generation libre", ""])
     for m_name, txt in generations.items():
         lines.append(f"- **{m_name}** : `{txt}`")
@@ -589,13 +808,17 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Benchmark ablation GbeByte v0.3")
+    p = argparse.ArgumentParser(description="Benchmark ablation GbeByte v0.4 (FR & Trilingue Africain)")
+    p.add_argument("--task", type=str, default="french", choices=["french", "african_trilingual"])
     p.add_argument("--quick", action="store_true", help="Mode rapide CPU sur corpus synthetique")
     p.add_argument("--wiki-only", action="store_true", help="Desactive FineWeb-2 et utilise uniquement Wikipedia FR")
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda"])
     p.add_argument("--out-dir", type=str, default="results_gbebyte")
     p.add_argument("--zip-path", type=str, default="")
     p.add_argument("--target-mb", type=float, default=100.0)
+    p.add_argument("--target-fr-mb", type=float, default=24.0)
+    p.add_argument("--target-yo-mb", type=float, default=24.0)
+    p.add_argument("--target-fon-mb", type=float, default=12.0)
     p.add_argument("--max-bytes-seen", type=int, default=48_000_000)
     p.add_argument("--d-model", type=int, default=384)
     p.add_argument("--n-layers", type=int, default=6)
@@ -605,7 +828,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--grad-accum", type=int, default=2)
     p.add_argument("--bpe-vocab", type=int, default=8192)
-    p.add_argument("--pooling-mode", type=str, default="cross_attn", choices=["cross_attn", "mean"])
+    p.add_argument("--pooling-mode", type=str, default="mean", choices=["cross_attn", "mean"])
     p.add_argument("--unpool-k", type=int, default=4)
     p.add_argument("--local-window", type=int, default=32)
     p.add_argument("--boundary-dropout", type=float, default=0.15)

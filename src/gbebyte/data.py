@@ -1,4 +1,4 @@
-"""Preparation de corpus francais ouverts (Wikipedia FR + FineWeb-2) sans fuite."""
+"""Preparation de corpus francais et trilingues africains ouverts (FR/YO/FON) sans fuite."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 from typing import Any, Iterator, Sequence
+import unicodedata
 
 import numpy as np
 import torch
@@ -93,14 +94,427 @@ def prepare_synthetic_french_corpus(
     return stats
 
 
-def _stream_hf_texts(dataset_name: str, config_name: str) -> Iterator[str]:
+def _stream_hf_texts(
+    dataset_name: str,
+    config_name: str,
+    min_len: int = 80,
+    combine_headline: bool = False,
+) -> Iterator[str]:
     from datasets import load_dataset  # type: ignore[import-not-found]
 
     ds = load_dataset(dataset_name, config_name, split="train", streaming=True)
     for row in ds:
-        txt = row.get("text", "")
-        if isinstance(txt, str) and len(txt.strip()) >= 80:
-            yield txt.strip() + "\n\n"
+        raw_txt = row.get("text", "")
+        if not isinstance(raw_txt, str):
+            continue
+        headline = row.get("headline", "") if combine_headline else ""
+        full_txt = f"{headline.strip()}\n{raw_txt.strip()}" if isinstance(headline, str) and headline.strip() else raw_txt
+        txt = _normalize_doc(full_txt)
+        if len(txt) >= min_len:
+            yield txt + "\n\n"
+
+
+def _normalize_doc(txt: str) -> str:
+    return unicodedata.normalize("NFC", txt).strip()
+
+
+_FONGBE_MARKERS = set("ɛɔɖàáèéìíòóùúěƐƆƉÀÁÈÉÌÍÒÓÙÚĚ")
+_YORUBA_SUBDOTS = set("ẹọṣẸỌṢ\u0323")
+
+
+def _is_clean_fongbe(txt: str) -> bool:
+    if len(txt) < 100:
+        return False
+    hits = sum(
+        1 for ch in txt if ch in _FONGBE_MARKERS or ("\u0300" <= ch <= "\u030c")
+    )
+    return (hits / float(len(txt))) >= 0.02
+
+
+def _is_clean_yoruba(txt: str) -> bool:
+    if len(txt) < 150:
+        return False
+    has_subdot = any(
+        ch in _YORUBA_SUBDOTS or "\u0323" in unicodedata.normalize("NFD", ch)
+        for ch in txt
+    )
+    if not has_subdot:
+        return False
+    diac_hits = sum(
+        1
+        for ch in txt
+        if ord(ch) >= 128 and (
+            ch in _YORUBA_SUBDOTS
+            or any(unicodedata.category(c) == "Mn" for c in unicodedata.normalize("NFD", ch))
+        )
+    )
+    return (diac_hits / float(len(txt))) >= 0.05
+
+
+def _doc_split_bucket_trilingual(doc_bytes: bytes) -> str:
+    """Split deterministe SHA-256 pour corpus trilingue (90% train / 5% val / 5% test)."""
+    digest = hashlib.sha256(doc_bytes).digest()
+    bucket = int.from_bytes(digest[:4], "little") % 1000
+    if bucket < 900:
+        return "train"
+    if bucket < 950:
+        return "val"
+    return "test"
+
+
+_SYNTHETIC_YORUBA_PARAGRAPHS = [
+    "Ìmọ̀ sáyẹ́ǹsì àti ìwádìí ìmọ̀-ẹ̀rọ ní ilẹ̀ Áfíríkà ń gbòòrò sí i pẹ̀lú àwọn èdè abínibí wa.",
+    "Ìlera ní Yorùbá pè ní oògùn ọrọ̀, àláfíà ẹni kọ̀ọ̀kan kò sì gbọdọ̀ jẹ́ ohun tí a óò fi ṣeré rárá.",
+    "Ní ìlú Èkó àti Ìbàdàn, àwọn akẹ́kọ̀ọ́ ń kọ́ bí ẹ̀rọ ayélujára ṣe lè lóye àmì ohùn òkè, àárín àti ìsàlẹ̀.",
+    "Ìdàgbàsókè iṣẹ́ àgbẹ̀ gẹ́gẹ́ bíi ọkà, iṣu àti ẹ̀gúsí nílò ìṣirò ojú-ọjọ́ tí ó péye lójoojúmọ́.",
+    "Àṣà àti ìtàn Yorùbá níí ṣe pẹ̀lú ọgbọ́n àtẹnudẹ́nu, oge àti ìbáṣepọ̀ rere láàárín àwọn ènìyàn.",
+    "Kíkọ́ èdè abínibí láì lo ìpínsọ̀rọ̀ BPE dúró gẹ́gẹ́ bíi ìṣẹ̀dá tuntun fún àwọn èdè tó ní àmì ohùn.",
+    "Ọ̀rọ̀ kọ̀ọ̀kan nínú èdè Yorùbá ní ìtumọ̀ tó yàtọ̀ nígbà tí àmì ohùn àti àmì ìsàlẹ̀ bá yí padà.",
+    "Ìfọwọ́sowọ́pọ̀ àwọn onímọ̀ ẹ̀rọ ní Ìwọ̀ Oòrùn Áfíríkà ń mú ìdàgbàsókè ìmọ̀-ẹ̀rọ bá gbogbo ènìyàn.",
+]
+
+_SYNTHETIC_FONGBE_PARAGRAPHS = [
+    "Nǔkplɔ́nmɛ ɖò Benɛɛto mɛ ɔ, mǐ nɔ́ kplɔ́n lee mǐ ná zán nǔnywɛ xwítíxwítí ɖò gbe mǐtɔn mɛ gbɔn é.",
+    "Wěmàxòkplé sùpípù tɔn ɔ tìtómɛ nù jíjlá tɔn ɖê nɔ́ kplé gbètóxwé gègě ɖò Benɛɛ kpo Tógó kpo.",
+    "Fɔngbè nyí gbe ɖé bɔ gbèzǐn kpo wuntun lɛ́ kpo ɖò tàjí tɔn, bɔ è ɖó ná nyá ɖɛ̌ ɖò wěmà mɛ.",
+    "Gbɛ̀tà gbɛ̀ ɔ́ bí tɔn ɖɔ xó dó acɛ gbɛ̀tɔ́ lɛ́ tɔn kpó sísí e è ɖó ná ɖó nú yě lɛ́ kpó wú.",
+    "Ɖò Kutɔnu kpó Agbǒmɛ̀ kpó ɔ́, dɔ̌nkpɛvú lɛ́ ń wà nǔnywɛ xwítíxwítí sín azɔ̌ dó bló nǔ yɔ̀yɔ̌.",
+    "Gletoxo lɛ́ ń kplɔ́n lee yě ná zán xókwín gbe tɔn lɛ́ gbɔn ɖò mɔ̀ ɛntɛnɛti tɔn jǐ.",
+    "Azɔ̌xwé lɛ́ kpó wěmàxɔmɛ́ lɛ́ kpó ń gɔ́ alɔ nú nǔkplɔ́nmɛ gbe tɔn lɛ́ sín lìnlìn ɖò Benɛɛ.",
+    "É nyí nǔ tàjì ɖɔ mɔ̀ ɔ́ ní mɔ̀nùjɛ̀ wuntun kpɛví lɛ́ mɛ ma gbà wekwin lɛ́ ɖò àmàcìnlìn mɛ ó.",
+]
+
+
+def _utf8_safe_cut(src: bytes | bytearray, pos: int, target_end: int) -> int:
+    """Aligne une coupure d'octets sur une frontiere UTF-8 valide (preferentiellement fin de ligne)."""
+    end = min(len(src), max(pos + 1, target_end))
+    if end >= len(src):
+        return len(src)
+    search_start = min(end, pos + max(1, (end - pos) // 2))
+    nl = src.rfind(b"\n", search_start, end)
+    if nl >= pos:
+        return nl + 1
+    while end > pos + 1 and ((src[end] & 0xC0) == 0x80 or src[end] in (0xCC, 0xCD)):
+        end -= 1
+    return end
+
+
+def _interleave_language_blocks(
+    streams: dict[str, bytes],
+    weights: dict[str, float],
+    target_bytes: int,
+    block_size: int = 4096,
+) -> bytes:
+    """Entrelace des blocs alignes UTF-8 entre langues selon des poids cibles."""
+    langs = [k for k in streams if len(streams[k]) > 0 and weights.get(k, 0.0) > 0.0]
+    if not langs:
+        return b""
+    w_sum = sum(weights[k] for k in langs)
+    norm_w = {k: weights[k] / w_sum for k in langs}
+
+    offsets = {k: 0 for k in langs}
+    written = {k: 0 for k in langs}
+    out = bytearray()
+    total_written = 0
+
+    while total_written < target_bytes:
+        cur_tot = max(1, total_written)
+        lang = max(langs, key=lambda k: norm_w[k] - (written[k] / float(cur_tot)))
+        src = streams[lang]
+        pos = offsets[lang]
+        end = _utf8_safe_cut(src, pos, pos + block_size)
+        chunk = src[pos:end]
+        offsets[lang] = end if end < len(src) else 0
+        if not chunk:
+            end0 = _utf8_safe_cut(src, 0, block_size)
+            chunk = src[:end0]
+        out.extend(chunk)
+        written[lang] += len(chunk)
+        total_written += len(chunk)
+
+    return bytes(out)
+
+
+def prepare_synthetic_trilingual_corpus(
+    out_dir: str | Path, target_mb: float = 0.24, seed: int = 42
+) -> dict[str, Any]:
+    """Genere un corpus trilingue FR/YO/FON deterministe hors-ligne pour tests et --quick."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    stats_path = out / "corpus_stats.json"
+    if (
+        stats_path.exists()
+        and (out / "train.bin").exists()
+        and (out / "test_fr.bin").exists()
+        and (out / "test_yo.bin").exists()
+        and (out / "test_fon.bin").exists()
+    ):
+        return json.loads(stats_path.read_text(encoding="utf-8"))
+
+    rng = np.random.default_rng(seed)
+    per_lang_bytes = max(int((target_mb / 3.0) * 1024 * 1024), 24_000)
+
+    lang_pools = {
+        "fr": _SYNTHETIC_FRENCH_PARAGRAPHS,
+        "yo": _SYNTHETIC_YORUBA_PARAGRAPHS,
+        "fon": _SYNTHETIC_FONGBE_PARAGRAPHS,
+    }
+    lang_splits: dict[str, dict[str, bytearray]] = {
+        k: {"train": bytearray(), "val": bytearray(), "test": bytearray()}
+        for k in lang_pools
+    }
+    docs_total = 0
+
+    for lang, paras in lang_pools.items():
+        bufs = lang_splits[lang]
+        idx = 0
+        while sum(len(b) for b in bufs.values()) < per_lang_bytes:
+            perm = rng.permutation(len(paras))
+            doc = _normalize_doc(" ".join(paras[i] for i in perm[:3]) + f" ({lang}-{idx}).") + "\n\n"
+            doc_b = doc.encode("utf-8")
+            bucket = _doc_split_bucket_trilingual(doc_b)
+            bufs[bucket].extend(doc_b)
+            idx += 1
+            docs_total += 1
+        # Garantit des splits non vides et UTF-8 valides en mode miniature
+        if len(bufs["val"]) < 2048 and len(bufs["train"]) > 0:
+            c1 = _utf8_safe_cut(bufs["train"], 0, 2048)
+            bufs["val"].extend(bufs["train"][:c1])
+        if len(bufs["test"]) < 2048 and len(bufs["train"]) > 0:
+            c1 = _utf8_safe_cut(bufs["train"], 0, 2048)
+            if len(bufs["train"]) > c1 + 512:
+                c2 = _utf8_safe_cut(bufs["train"], c1, c1 + 2048)
+                bufs["test"].extend(bufs["train"][c1:c2])
+            else:
+                bufs["test"].extend(bufs["train"][:c1])
+        for sp in ("train", "val", "test"):
+            (out / f"{sp}_{lang}.bin").write_bytes(bytes(bufs[sp]))
+
+    train_bytes = _interleave_language_blocks(
+        {k: bytes(lang_splits[k]["train"]) for k in ("fr", "yo", "fon")},
+        {"fr": 0.40, "yo": 0.35, "fon": 0.25},
+        target_bytes=sum(len(lang_splits[k]["train"]) for k in ("fr", "yo", "fon")),
+        block_size=1024,
+    )
+    val_bytes = _interleave_language_blocks(
+        {k: bytes(lang_splits[k]["val"]) for k in ("fr", "yo", "fon")},
+        {"fr": 1.0 / 3.0, "yo": 1.0 / 3.0, "fon": 1.0 / 3.0},
+        target_bytes=sum(len(lang_splits[k]["val"]) for k in ("fr", "yo", "fon")),
+        block_size=1024,
+    )
+    test_bytes = _interleave_language_blocks(
+        {k: bytes(lang_splits[k]["test"]) for k in ("fr", "yo", "fon")},
+        {"fr": 1.0 / 3.0, "yo": 1.0 / 3.0, "fon": 1.0 / 3.0},
+        target_bytes=sum(len(lang_splits[k]["test"]) for k in ("fr", "yo", "fon")),
+        block_size=1024,
+    )
+    (out / "train.bin").write_bytes(train_bytes)
+    (out / "val.bin").write_bytes(val_bytes)
+    (out / "test.bin").write_bytes(test_bytes)
+
+    stats = {
+        "source": "synthetic_trilingual_offline (fr+yo+fon)",
+        "seed": seed,
+        "train_bytes": len(train_bytes),
+        "val_bytes": len(val_bytes),
+        "test_bytes": len(test_bytes),
+        "docs_total": docs_total,
+        "per_language": {
+            lang: {
+                "train_bytes": len(lang_splits[lang]["train"]),
+                "val_bytes": len(lang_splits[lang]["val"]),
+                "test_bytes": len(lang_splits[lang]["test"]),
+            }
+            for lang in ("fr", "yo", "fon")
+        },
+    }
+    stats_path.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+    return stats
+
+
+def prepare_african_trilingual_corpus(
+    out_dir: str | Path,
+    target_fr_mb: float = 24.0,
+    target_yo_mb: float = 24.0,
+    target_fon_mb: float = 12.0,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Construit un corpus officiel FR + Yoruba + Fongbe filtre par qualite sans fuite."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    stats_path = out / "corpus_stats.json"
+    if (
+        stats_path.exists()
+        and (out / "train.bin").exists()
+        and (out / "test_fr.bin").exists()
+        and (out / "test_yo.bin").exists()
+        and (out / "test_fon.bin").exists()
+    ):
+        return json.loads(stats_path.read_text(encoding="utf-8"))
+
+    def _collect_filtered_lang(
+        lang: str,
+        target_bytes: int,
+        sources: list[tuple[str, str, bool]],
+        filter_fn: Any | None,
+    ) -> tuple[dict[str, bytes], int, int]:
+        splits = {"train": bytearray(), "val": bytearray(), "test": bytearray()}
+        seen: set[bytes] = set()
+        docs_kept = 0
+        docs_rejected = 0
+        total_collected = 0
+
+        iters: list[tuple[str, Iterator[str] | None]] = []
+        for ds_name, cfg_name, has_hl in sources:
+            try:
+                it = _stream_hf_texts(ds_name, cfg_name, min_len=80, combine_headline=has_hl)
+                first = next(it)
+
+                def _prepend(f: str, r: Iterator[str]) -> Iterator[str]:
+                    yield f
+                    yield from r
+
+                iters.append((f"{ds_name}:{cfg_name}", _prepend(first, it)))
+            except Exception:
+                continue
+
+        if lang == "fr" and len(iters) >= 2:
+            turn = 0
+            active = list(iters)
+            while total_collected < target_bytes and active:
+                idx = turn % len(active)
+                _, it = active[idx]
+                assert it is not None
+                try:
+                    doc = next(it)
+                except StopIteration:
+                    active.pop(idx)
+                    continue
+                turn += 1
+                if filter_fn is not None and not filter_fn(doc):
+                    docs_rejected += 1
+                    continue
+                doc_b = doc.encode("utf-8", errors="ignore")
+                h = hashlib.sha256(doc_b).digest()[:16]
+                if h in seen:
+                    continue
+                seen.add(h)
+                sp = _doc_split_bucket_trilingual(doc_b)
+                splits[sp].extend(doc_b)
+                total_collected += len(doc_b)
+                docs_kept += 1
+        else:
+            for _, it in iters:
+                if total_collected >= target_bytes or it is None:
+                    continue
+                for doc in it:
+                    if total_collected >= target_bytes:
+                        break
+                    if filter_fn is not None and not filter_fn(doc):
+                        docs_rejected += 1
+                        continue
+                    doc_b = doc.encode("utf-8", errors="ignore")
+                    h = hashlib.sha256(doc_b).digest()[:16]
+                    if h in seen:
+                        continue
+                    seen.add(h)
+                    sp = _doc_split_bucket_trilingual(doc_b)
+                    splits[sp].extend(doc_b)
+                    total_collected += len(doc_b)
+                    docs_kept += 1
+
+        if total_collected == 0:
+            raise RuntimeError(f"Aucune donnee propre collectee pour la langue '{lang}'")
+        for sp in ("train", "val", "test"):
+            (out / f"{sp}_{lang}.bin").write_bytes(bytes(splits[sp]))
+        return {sp: bytes(splits[sp]) for sp in ("train", "val", "test")}, docs_kept, docs_rejected
+
+    fr_splits, fr_kept, fr_rej = _collect_filtered_lang(
+        "fr",
+        int(target_fr_mb * 1024 * 1024),
+        [("wikimedia/wikipedia", "20231101.fr", False), ("HuggingFaceFW/fineweb-2", "fra_Latn", False)],
+        filter_fn=None,
+    )
+    yo_splits, yo_kept, yo_rej = _collect_filtered_lang(
+        "yo",
+        int(target_yo_mb * 1024 * 1024),
+        [
+            ("masakhane/masakhanews", "yor", True),
+            ("HuggingFaceFW/fineweb-2", "yor_Latn", False),
+            ("wikimedia/wikipedia", "20231101.yo", False),
+        ],
+        filter_fn=_is_clean_yoruba,
+    )
+    fon_splits, fon_kept, fon_rej = _collect_filtered_lang(
+        "fon",
+        int(target_fon_mb * 1024 * 1024),
+        [
+            ("HuggingFaceFW/fineweb-2", "fon_Latn", False),
+            ("wikimedia/wikipedia", "20231101.fon", False),
+        ],
+        filter_fn=_is_clean_fongbe,
+    )
+
+    per_lang_splits = {"fr": fr_splits, "yo": yo_splits, "fon": fon_splits}
+    target_train_total = int((target_fr_mb + target_yo_mb + target_fon_mb) * 0.90 * 1024 * 1024)
+    raw_train_total = sum(len(per_lang_splits[k]["train"]) for k in ("fr", "yo", "fon"))
+    train_bytes = _interleave_language_blocks(
+        {k: per_lang_splits[k]["train"] for k in ("fr", "yo", "fon")},
+        {"fr": 0.40, "yo": 0.35, "fon": 0.25},
+        target_bytes=max(raw_train_total, target_train_total),
+        block_size=4096,
+    )
+    val_total = sum(len(per_lang_splits[k]["val"]) for k in ("fr", "yo", "fon"))
+    val_bytes = _interleave_language_blocks(
+        {k: per_lang_splits[k]["val"] for k in ("fr", "yo", "fon")},
+        {"fr": 1.0 / 3.0, "yo": 1.0 / 3.0, "fon": 1.0 / 3.0},
+        target_bytes=val_total,
+        block_size=4096,
+    )
+    test_total = sum(len(per_lang_splits[k]["test"]) for k in ("fr", "yo", "fon"))
+    test_bytes = _interleave_language_blocks(
+        {k: per_lang_splits[k]["test"] for k in ("fr", "yo", "fon")},
+        {"fr": 1.0 / 3.0, "yo": 1.0 / 3.0, "fon": 1.0 / 3.0},
+        target_bytes=test_total,
+        block_size=4096,
+    )
+    (out / "train.bin").write_bytes(train_bytes)
+    (out / "val.bin").write_bytes(val_bytes)
+    (out / "test.bin").write_bytes(test_bytes)
+
+    stats = {
+        "source": "african_trilingual_official (FR: wiki+fw2 | YO: masakhanews+fw2+wiki | FON: fw2+wiki)",
+        "seed": seed,
+        "train_bytes": len(train_bytes),
+        "val_bytes": len(val_bytes),
+        "test_bytes": len(test_bytes),
+        "docs_total": fr_kept + yo_kept + fon_kept,
+        "per_language": {
+            "fr": {
+                "docs_kept": fr_kept,
+                "docs_rejected": fr_rej,
+                "train_bytes": len(fr_splits["train"]),
+                "val_bytes": len(fr_splits["val"]),
+                "test_bytes": len(fr_splits["test"]),
+            },
+            "yo": {
+                "docs_kept": yo_kept,
+                "docs_rejected": yo_rej,
+                "train_bytes": len(yo_splits["train"]),
+                "val_bytes": len(yo_splits["val"]),
+                "test_bytes": len(yo_splits["test"]),
+            },
+            "fon": {
+                "docs_kept": fon_kept,
+                "docs_rejected": fon_rej,
+                "train_bytes": len(fon_splits["train"]),
+                "val_bytes": len(fon_splits["val"]),
+                "test_bytes": len(fon_splits["test"]),
+            },
+        },
+    }
+    stats_path.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+    return stats
 
 
 def prepare_french_corpus(

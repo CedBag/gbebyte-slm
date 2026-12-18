@@ -43,6 +43,9 @@ def _build_tables() -> dict[str, np.ndarray]:
     is_continuation = (left_idx >= 8) & (left_idx <= 11)
     # 110x, 1110, 1111 (0xC0..0xFF) = KANA, OTURA, OKANRAN, IKA (12..15)
     is_multibyte_start = left_idx >= 12
+    # 0xCC (204) et 0xCD (205) : octets d'entete des diacritiques combinants U+0300..U+036F (tons fongbe/yoruba)
+    is_combining_lead = (left_idx == 12) & ((right_idx == 12) | (right_idx == 13))
+    is_non_splittable = is_continuation | is_combining_lead
 
     # Separateurs grammaticaux ASCII pour le patching deterministe (Version A)
     separator_bytes = set([9, 10, 13, 32])
@@ -59,6 +62,8 @@ def _build_tables() -> dict[str, np.ndarray]:
         "fa_vec": fa_vec,
         "is_continuation": is_continuation,
         "is_multibyte_start": is_multibyte_start,
+        "is_combining_lead": is_combining_lead,
+        "is_non_splittable": is_non_splittable,
         "is_separator": is_separator,
     }
 
@@ -73,6 +78,8 @@ BYTE_RIGHT_VEC: np.ndarray = _TABLES["right_vec"]
 BYTE_FA_VEC: np.ndarray = _TABLES["fa_vec"]
 BYTE_IS_CONTINUATION: np.ndarray = _TABLES["is_continuation"]
 BYTE_IS_MULTIBYTE_START: np.ndarray = _TABLES["is_multibyte_start"]
+BYTE_IS_COMBINING_LEAD: np.ndarray = _TABLES["is_combining_lead"]
+BYTE_IS_NON_SPLITTABLE: np.ndarray = _TABLES["is_non_splittable"]
 BYTE_IS_SEPARATOR: np.ndarray = _TABLES["is_separator"]
 
 
@@ -115,4 +122,5 @@ def byte_to_du_info(byte_val: int) -> dict[str, Any]:
         "right_code": str(KPOLI_16[j]["code"]),
         "fa_vector": BYTE_FA_VEC[b].tolist(),
         "utf8_role": utf8_role,
+        "is_combining_lead": bool(BYTE_IS_COMBINING_LEAD[b]),
     }
