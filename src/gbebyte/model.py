@@ -17,7 +17,7 @@ from gbebyte.patching import (
     dechunk_patches,
     pool_and_shift_patches,
 )
-from gbebyte.transformer import CausalTransformerBackbone, RMSNorm
+from gbebyte.transformer import CausalTransformerBackbone, LocalWindowTransformerBlock, RMSNorm
 
 
 VALID_ARCH_TYPES = (
@@ -44,6 +44,8 @@ class GbeByteConfig:
     max_seq_len: int = 2048
     max_patch_len: int = 8
     target_ratio: float = 4.0
+    local_window_size: int = 32
+    boundary_dropout: float = 0.15
     use_conv: bool = True
     tie_weights: bool = True
 
@@ -86,9 +88,15 @@ class GbeByteSLM(nn.Module):
                 ]
             )
             if config.arch_type == "byte_patch_flat":
-                self.patcher: nn.Module = NaiveSpacePatcher(max_patch_len=config.max_patch_len)
+                self.patcher: nn.Module = NaiveSpacePatcher(
+                    max_patch_len=config.max_patch_len,
+                    boundary_dropout=config.boundary_dropout,
+                )
             elif config.arch_type == "fabyte_det":
-                self.patcher = DeterministicKpoliPatcher(max_patch_len=config.max_patch_len)
+                self.patcher = DeterministicKpoliPatcher(
+                    max_patch_len=config.max_patch_len,
+                    boundary_dropout=config.boundary_dropout,
+                )
             else:
                 self.patcher = LearnedHNetKpoliPatcher(d_model=d, target_ratio=config.target_ratio)
 
@@ -98,7 +106,14 @@ class GbeByteSLM(nn.Module):
             self.local_decoder = nn.ModuleList(
                 [
                     CausalConvSwiGLUBlock(d, kernel_size=4, dilation=1, d_ff=local_ff, dropout=config.dropout),
-                    CausalConvSwiGLUBlock(d, kernel_size=4, dilation=2, d_ff=local_ff, dropout=config.dropout),
+                    LocalWindowTransformerBlock(
+                        d,
+                        config.n_heads,
+                        local_ff,
+                        window_size=config.local_window_size,
+                        dropout=config.dropout,
+                        max_seq_len=config.max_seq_len,
+                    ),
                 ]
             )
             self.norm_final = RMSNorm(d)
@@ -225,3 +240,41 @@ class GbeByteSLM(nn.Module):
         if was_training:
             self.train()
         return out
+
+
+def build_ablation_config(
+    arch_type: str,
+    vocab_size: int = 8192,
+    d_model: int = 384,
+    n_layers: int = 6,
+    n_heads: int = 6,
+    d_ff: int = 1024,
+    max_seq_len: int = 2048,
+    local_window_size: int = 32,
+    boundary_dropout: float = 0.15,
+    iso_params: bool = True,
+) -> GbeByteConfig:
+    """Construit une configuration iso-parametres (Option A) pour chaque variante."""
+    eff_layers = int(n_layers)
+    local_ff = None
+    if iso_params:
+        if arch_type == "byte_naive":
+            eff_layers = int(n_layers) + 2
+        elif arch_type in ("byte_patch_flat", "fabyte_det", "fabyte_learned"):
+            # Option A : compense les blocs locaux sans depasser M0_BPE ni M1_Naive
+            local_ff = int(d_model)
+
+    return GbeByteConfig(
+        arch_type=arch_type,
+        vocab_size=vocab_size if arch_type == "bpe" else 256,
+        d_model=d_model,
+        n_layers=eff_layers,
+        n_heads=n_heads,
+        d_ff=d_ff,
+        local_d_ff=local_ff,
+        max_seq_len=max_seq_len,
+        max_patch_len=8,
+        target_ratio=4.0,
+        local_window_size=local_window_size,
+        boundary_dropout=boundary_dropout,
+    )

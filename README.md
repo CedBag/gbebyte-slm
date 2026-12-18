@@ -60,16 +60,16 @@ Exécution complète en **`666,81 s` (`11 min 07 s`)** sur **Tesla T4**, `80,1 M
 # Tests unitaires (isomorphisme UTF-8/Fâ, causalité autograd grad_futur == 0, métriques BPB)
 pytest tests/ -v
 
-# Smoke test local complet (corpus français synthétique offline, 5 modèles en mode --quick)
+# Smoke test local complet (corpus français synthétique offline, 6 runs dont M0_BPE_TimeMatched en mode --quick)
 python -m gbebyte.train_benchmark --quick --device cpu --out-dir results_quick
 
-# Exécution complète sur GPU Kaggle Tesla T4 (voir kaggle/gbebyte_french_ablation_v1.ipynb)
-python -m gbebyte.train_benchmark --target-mb 80 --max-bytes-seen 12000000 --device cuda --out-dir results_gbebyte_v1 --zip-path results_gbebyte_v1.zip
+# Protocole consolide v0.2 sur GPU Kaggle Tesla T4 (iso-parametres Option A, seq_len=1024, time-match BPE)
+python -m gbebyte.train_benchmark --target-mb 100 --max-bytes-seen 48000000 --seq-len 1024 --batch-size 8 --grad-accum 2 --local-window 32 --boundary-dropout 0.15 --time-match-bpe --device cuda --out-dir results_gbebyte_v2 --zip-path results_gbebyte_v2.zip
 ```
 
 ### Exécution sur Kaggle
 
-- **Dépôt public :** importez directement `kaggle/gbebyte_french_ablation_v1.ipynb`, activez **GPU T4 x1** et **Internet**, puis lancez *Run All* (aucun token requis).
+- **Dépôt public :** importez `kaggle/gbebyte_french_ablation_v2.ipynb` (protocole consolide `v0.2`) ou `v1.ipynb`, activez **GPU T4 x1** et **Internet**, puis lancez *Run All* (aucun token requis).
 - **Si vous basculez le dépôt en privé :** ajoutez un token GitHub en lecture seule sous le secret Kaggle **`GITHUB_TOKEN`** (*Add-ons -> Secrets*), le notebook le lira puis nettoiera aussitôt `.git/config`.
 
 ---

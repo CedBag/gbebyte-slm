@@ -5,8 +5,9 @@ from __future__ import annotations
 import pytest
 import torch
 
-from gbebyte.model import GbeByteConfig, GbeByteSLM
+from gbebyte.model import GbeByteConfig, GbeByteSLM, build_ablation_config
 from gbebyte.patching import DeterministicKpoliPatcher, LearnedHNetKpoliPatcher
+from gbebyte.transformer import LocalWindowTransformerBlock
 from gbebyte.utf8_fa import BYTE_IS_CONTINUATION, text_to_bytes
 
 
@@ -164,3 +165,91 @@ def test_generation_produces_expected_length():
     prompt = torch.tensor([text_to_bytes("Bonjour")], dtype=torch.long)
     out = model.generate(prompt, max_new_tokens=10, temperature=0.8, top_k=20)
     assert out.shape == (1, len(prompt[0]) + 10)
+
+
+def test_local_window_attention_causality_and_locality():
+    """Verifie causalite stricte (grad_futur == 0) et localite (t' <= t - W -> grad == 0)."""
+    torch.manual_seed(7)
+    window_size = 6
+    blk = LocalWindowTransformerBlock(d_model=32, n_heads=4, d_ff=64, window_size=window_size, max_seq_len=64)
+    blk.eval()
+
+    seq_len = 20
+    q = 14
+    x = torch.randn(1, seq_len, 32, requires_grad=True)
+    y = blk(x)
+    y[0, q].sum().backward()
+
+    assert x.grad is not None
+    # Zéro fuite du futur (t' > q)
+    assert x.grad[0, q + 1 :].abs().max().item() == 0.0
+    # Zéro dependance au-dela de la fenetre [q - window_size + 1 .. q]
+    assert x.grad[0, : q - window_size + 1].abs().max().item() == 0.0
+    # Dependance active dans la fenetre locale
+    assert x.grad[0, q - window_size + 1 : q + 1].abs().sum().item() > 0.0
+
+
+def test_boundary_dropout_preserves_utf8_and_causality():
+    """Verifie que boundary_dropout en mode train() ne coupe jamais 10xx et reste causal."""
+    torch.manual_seed(11)
+    cfg = GbeByteConfig(
+        arch_type="fabyte_det",
+        d_model=32,
+        n_layers=2,
+        n_heads=4,
+        d_ff=64,
+        max_seq_len=64,
+        max_patch_len=6,
+        local_window_size=12,
+        boundary_dropout=0.50,
+    )
+    model = GbeByteSLM(cfg)
+    raw = text_to_bytes("L'été étudie l'école à Cotonou : ɛ, ɔ!")
+    x = torch.tensor([raw], dtype=torch.long)
+    is_cont = torch.tensor([bool(BYTE_IS_CONTINUATION[b]) for b in raw], dtype=torch.bool).unsqueeze(0)
+
+    model.train()
+    for q in [2, 10, len(raw) - 2]:
+        e_in = model.embed_input_tokens(x).detach().requires_grad_(True)
+        logits, aux = model.forward_from_embeddings(x, e_in)
+        assert not bool((aux["start_mask"] & is_cont).any().item())
+        logits[0, q].sum().backward()
+        assert e_in.grad is not None
+        assert e_in.grad[0, q + 1 :].abs().max().item() == 0.0
+
+    # En mode eval(), le patching est 100% deterministe
+    model.eval()
+    with torch.no_grad():
+        l1, a1 = model(x, return_aux=True)
+        l2, a2 = model(x, return_aux=True)
+    assert torch.equal(a1["start_mask"], a2["start_mask"])
+    assert torch.allclose(l1, l2, atol=1e-6)
+
+
+def test_iso_parameter_alignment_option_a():
+    """Verifie Option A : ecart total < 5% et M3A/M3B < M1_Byte_Naive en parametres totaux et hors emb."""
+    specs = ("bpe", "byte_naive", "byte_patch_flat", "fabyte_det", "fabyte_learned")
+    counts = {}
+    for arch in specs:
+        cfg = build_ablation_config(
+            arch_type=arch,
+            vocab_size=8192,
+            d_model=384,
+            n_layers=6,
+            n_heads=6,
+            d_ff=1024,
+            max_seq_len=2048,
+            local_window_size=32,
+            boundary_dropout=0.15,
+            iso_params=True,
+        )
+        m = GbeByteSLM(cfg)
+        counts[arch] = m.count_parameters()
+
+    totals = [c["total_params"] for c in counts.values()]
+    spread = (max(totals) - min(totals)) / float(min(totals))
+    assert spread < 0.05, f"Ecart iso-parametres trop grand : {spread:.4f} ({counts})"
+    assert counts["fabyte_det"]["total_params"] < counts["byte_naive"]["total_params"]
+    assert counts["fabyte_det"]["non_emb_params"] < counts["byte_naive"]["non_emb_params"]
+    assert counts["fabyte_learned"]["total_params"] < counts["byte_naive"]["total_params"]
+    assert counts["fabyte_learned"]["non_emb_params"] < counts["byte_naive"]["non_emb_params"]

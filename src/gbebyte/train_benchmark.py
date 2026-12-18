@@ -29,7 +29,7 @@ from gbebyte.metrics import (
     compute_byte_accent_metrics,
     inject_french_typo_noise,
 )
-from gbebyte.model import GbeByteConfig, GbeByteSLM
+from gbebyte.model import GbeByteConfig, GbeByteSLM, build_ablation_config
 from gbebyte.utf8_fa import bytes_to_text, text_to_bytes
 
 
@@ -187,6 +187,9 @@ def _train_single_model(
     device: torch.device,
     tokenizer: Any | None = None,
     bytes_per_token: float = 1.0,
+    grad_accum: int = 1,
+    eval_seq_len: int = 512,
+    max_wall_seconds: float | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
     model = GbeByteSLM(cfg).to(device)
     params = model.count_parameters()
@@ -195,6 +198,7 @@ def _train_single_model(
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     warmup = max(2, min(100, max_steps // 10))
     ratio_weight = 0.03 if arch_type == "fabyte_learned" else 0.0
+    accum = max(1, int(grad_accum))
 
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
@@ -207,33 +211,39 @@ def _train_single_model(
 
     for step in range(max_steps):
         model.train()
-        try:
-            x, y = next(train_iter)
-        except StopIteration:
-            train_iter = iter(train_loader)
-            x, y = next(train_iter)
-
-        x = x.to(device, non_blocking=True)
-        y = y.to(device, non_blocking=True)
         cur_lr = _cosine_lr(step, max_steps, lr, warmup)
         for pg in optimizer.param_groups:
             pg["lr"] = cur_lr
 
         optimizer.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", enabled=use_amp):
-            logits, aux = model(x, return_aux=True)
-            ce_loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), y.reshape(-1))
-            loss = ce_loss + ratio_weight * aux["ratio_loss"].float()
+        step_ce_nats = 0.0
+        for _ in range(accum):
+            try:
+                x, y = next(train_iter)
+            except StopIteration:
+                train_iter = iter(train_loader)
+                x, y = next(train_iter)
 
-        scaler.scale(loss).backward()
+            x = x.to(device, non_blocking=True)
+            y = y.to(device, non_blocking=True)
+            with torch.amp.autocast("cuda", enabled=use_amp):
+                logits, aux = model(x, return_aux=True)
+                ce_loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), y.reshape(-1))
+                loss = (ce_loss + ratio_weight * aux["ratio_loss"].float()) / float(accum)
+
+            scaler.scale(loss).backward()
+            step_ce_nats += float(ce_loss.item()) / float(accum)
+            bytes_seen += int(round(y.numel() * bytes_per_token))
+
         scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         scaler.step(optimizer)
         scaler.update()
 
-        bytes_seen += int(round(y.numel() * bytes_per_token))
+        elapsed_now = time.perf_counter() - t_start
+        time_reached = max_wall_seconds is not None and elapsed_now >= max_wall_seconds
 
-        if (step + 1) % eval_every == 0 or (step + 1) == max_steps:
+        if (step + 1) % eval_every == 0 or (step + 1) == max_steps or time_reached:
             if arch_type == "bpe":
                 val_m = _evaluate_bpe_split(model, val_loader, device, bytes_per_token, max_batches=25)
             else:
@@ -243,11 +253,13 @@ def _train_single_model(
                     "model": model_name,
                     "step": step + 1,
                     "bytes_seen": bytes_seen,
-                    "train_bpb": float(ce_loss.item()) / math.log(2.0) * (1.0 / bytes_per_token if arch_type == "bpe" else 1.0),
+                    "train_bpb": step_ce_nats / math.log(2.0) * (1.0 / bytes_per_token if arch_type == "bpe" else 1.0),
                     "val_bpb": val_m["bpb"],
                     "compression_ratio": val_m["compression_ratio"],
                 }
             )
+        if time_reached:
+            break
 
     train_s = time.perf_counter() - t_start
     peak_vram = float(torch.cuda.max_memory_allocated(device) / (1024**2)) if device.type == "cuda" else 0.0
@@ -263,8 +275,8 @@ def _train_single_model(
         gen_ids = model.generate(prompt_ids, max_new_tokens=64, temperature=0.8, top_k=40)
         gen_text = bytes_to_text(gen_ids[0].tolist())
 
-    noise5 = _evaluate_noise_bpb(model, test_sample_text, 0.05, cfg.max_seq_len // 2, device, tokenizer=tokenizer if arch_type == "bpe" else None)
-    noise10 = _evaluate_noise_bpb(model, test_sample_text, 0.10, cfg.max_seq_len // 2, device, tokenizer=tokenizer if arch_type == "bpe" else None)
+    noise5 = _evaluate_noise_bpb(model, test_sample_text, 0.05, eval_seq_len, device, tokenizer=tokenizer if arch_type == "bpe" else None)
+    noise10 = _evaluate_noise_bpb(model, test_sample_text, 0.10, eval_seq_len, device, tokenizer=tokenizer if arch_type == "bpe" else None)
 
     summary = {
         "model": model_name,
@@ -327,12 +339,16 @@ def _save_plots(results: list[dict[str, Any]], out_dir: Path) -> None:
 
     byte_results = [r for r in results if r["accented_byte_bpb"] != "nan"]
     bx = np.arange(len(byte_results))
+    bw = 0.36
     acc = [float(r["accented_byte_bpb"]) for r in byte_results]
-    ax2.bar(bx, acc, color="#059669")
+    cont = [float(r["continuation_bpb"]) if r["continuation_bpb"] != "nan" else 0.0 for r in byte_results]
+    ax2.bar(bx - bw / 2, acc, width=bw, color="#059669", label="Multi-octets >=128 (BPB)")
+    ax2.bar(bx + bw / 2, cont, width=bw, color="#0284c7", label="Continuation 10xx (BPB)")
     ax2.set_xticks(bx)
     ax2.set_xticklabels([r["model"] for r in byte_results], rotation=20, ha="right")
-    ax2.set_ylabel("BPB octets accentues UTF-8 (>= 128)")
-    ax2.set_title("Fidelite multi-octets francais (plus bas = meilleur)")
+    ax2.set_ylabel("Bits-Per-Byte (plus bas = meilleur)")
+    ax2.set_title("Fidelite UTF-8 & octets de continuation")
+    ax2.legend()
     ax2.grid(axis="y", linestyle=":", alpha=0.5)
     fig2.tight_layout()
     fig2.savefig(out_dir / "fig2_efficiency_and_accents.png", dpi=150)
@@ -354,11 +370,21 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     if args.quick:
         corpus_stats = prepare_synthetic_french_corpus(data_dir, target_mb=0.18, seed=args.seed)
         d_model, n_layers, n_heads, d_ff = 64, 2, 4, 128
-        seq_len, batch_size, vocab_size, max_bytes_seen = 128, 8, 512, 49_152
+        seq_len, batch_size, grad_accum, vocab_size, max_bytes_seen = 128, 4, 2, 512, 24_576
+        iso_params = bool(args.iso_params)
+        time_match_bpe = True
     else:
         corpus_stats = prepare_french_corpus(data_dir, target_mb=args.target_mb, mix_fineweb=not args.wiki_only, seed=args.seed)
         d_model, n_layers, n_heads, d_ff = args.d_model, args.n_layers, args.n_heads, args.d_ff
-        seq_len, batch_size, vocab_size, max_bytes_seen = args.seq_len, args.batch_size, args.bpe_vocab, args.max_bytes_seen
+        seq_len, batch_size, grad_accum, vocab_size, max_bytes_seen = (
+            args.seq_len,
+            args.batch_size,
+            args.grad_accum,
+            args.bpe_vocab,
+            args.max_bytes_seen,
+        )
+        iso_params = bool(args.iso_params)
+        time_match_bpe = bool(args.time_match_bpe)
 
     tok = train_bpe_tokenizer(data_dir / "train.bin", data_dir / "bpe_tok.json", vocab_size=vocab_size)
     bpe_train_ids, train_raw_bytes = encode_bin_with_bpe(data_dir / "train.bin", tok, data_dir / "train_bpe.npy")
@@ -392,36 +418,35 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     generations: dict[str, str] = {}
 
     t_all = time.perf_counter()
+    m0_steps = 8
+    m0_seconds = 1.0
+    m3a_seconds = 1.0
+
     for model_name, arch_type in MODEL_SPECS:
         _set_seed(args.seed)
+        cfg = build_ablation_config(
+            arch_type=arch_type,
+            vocab_size=tok.get_vocab_size(),
+            d_model=d_model,
+            n_layers=n_layers,
+            n_heads=n_heads,
+            d_ff=d_ff,
+            max_seq_len=max(2048, seq_len * 2),
+            local_window_size=args.local_window,
+            boundary_dropout=args.boundary_dropout,
+            iso_params=iso_params,
+        )
         if arch_type == "bpe":
-            steps = max(8, int(round(max_bytes_seen / max(1.0, batch_size * bpe_seq * bytes_per_token))))
-            cfg = GbeByteConfig(
-                arch_type="bpe",
-                vocab_size=tok.get_vocab_size(),
-                d_model=d_model,
-                n_layers=n_layers,
-                n_heads=n_heads,
-                d_ff=d_ff,
-                max_seq_len=max(1024, bpe_seq * 2),
-            )
+            steps = max(8, int(round(max_bytes_seen / max(1.0, grad_accum * batch_size * bpe_seq * bytes_per_token))))
+            m0_steps = steps
             tr_l, va_l, te_l = bpe_train_loader, bpe_val_loader, bpe_test_loader
             bpt = bytes_per_token
+            e_seq = bpe_seq
         else:
-            steps = max(8, int(round(max_bytes_seen / float(batch_size * seq_len))))
-            cfg = GbeByteConfig(
-                arch_type=arch_type,
-                vocab_size=256,
-                d_model=d_model,
-                n_layers=n_layers,
-                n_heads=n_heads,
-                d_ff=d_ff,
-                max_seq_len=max(1024, seq_len * 2),
-                max_patch_len=8,
-                target_ratio=4.0,
-            )
+            steps = max(8, int(round(max_bytes_seen / float(grad_accum * batch_size * seq_len))))
             tr_l, va_l, te_l = byte_train_loader, byte_val_loader, byte_test_loader
             bpt = 1.0
+            e_seq = seq_len
 
         summary, curves, gen_sample = _train_single_model(
             model_name=model_name,
@@ -436,14 +461,58 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             device=device,
             tokenizer=tok,
             bytes_per_token=bpt,
+            grad_accum=grad_accum,
+            eval_seq_len=e_seq,
         )
+        if model_name == "M0_BPE_Baseline":
+            m0_seconds = float(summary["train_seconds"])
+        elif model_name == "M3A_FaByte_Det":
+            m3a_seconds = float(summary["train_seconds"])
+
         results.append(summary)
         all_curves.extend(curves)
         generations[model_name] = gen_sample
 
+        if time_match_bpe and model_name == "M3A_FaByte_Det":
+            _set_seed(args.seed)
+            tm_cfg = build_ablation_config(
+                arch_type="bpe",
+                vocab_size=tok.get_vocab_size(),
+                d_model=d_model,
+                n_layers=n_layers,
+                n_heads=n_heads,
+                d_ff=d_ff,
+                max_seq_len=max(2048, bpe_seq * 2),
+                local_window_size=args.local_window,
+                boundary_dropout=args.boundary_dropout,
+                iso_params=iso_params,
+            )
+            est_steps = max(m0_steps, int(round(m0_steps * (m3a_seconds / max(m0_seconds, 0.05)) * 1.25)))
+            tm_summary, tm_curves, tm_gen = _train_single_model(
+                model_name="M0_BPE_TimeMatched",
+                arch_type="bpe",
+                train_loader=bpe_train_loader,
+                val_loader=bpe_val_loader,
+                test_loader=bpe_test_loader,
+                test_sample_text=test_sample_text,
+                cfg=tm_cfg,
+                max_steps=est_steps,
+                lr=args.lr,
+                device=device,
+                tokenizer=tok,
+                bytes_per_token=bytes_per_token,
+                grad_accum=grad_accum,
+                eval_seq_len=bpe_seq,
+                max_wall_seconds=m3a_seconds,
+            )
+            results.append(tm_summary)
+            all_curves.extend(tm_curves)
+            generations["M0_BPE_TimeMatched"] = tm_gen
+
     total_seconds = round(time.perf_counter() - t_all, 2)
     meta = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "version": "0.2.0",
         "device": str(device),
         "gpu_name": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
         "quick_mode": bool(args.quick),
@@ -452,6 +521,12 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "d_model": d_model,
         "n_layers": n_layers,
         "seq_len": seq_len,
+        "batch_size": batch_size,
+        "grad_accum": grad_accum,
+        "iso_params": iso_params,
+        "local_window_size": args.local_window,
+        "boundary_dropout": args.boundary_dropout,
+        "time_match_bpe": time_match_bpe,
         "max_bytes_seen_target": max_bytes_seen,
         "total_seconds": total_seconds,
     }
@@ -470,19 +545,20 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     _save_plots(results, out_dir)
 
     lines = [
-        "# Rapport d'ablation GbeByte v0.1 (Francais sans tokeniseur)",
+        "# Rapport d'ablation GbeByte v0.2 (Francais sans tokeniseur)",
         "",
         f"- Date : {meta['timestamp']} | Device : {meta['gpu_name']} | Duree : {total_seconds} s",
         f"- Corpus : {corpus_stats.get('source')} (Train: {corpus_stats.get('train_bytes')} octets, Val: {corpus_stats.get('val_bytes')}, Test: {corpus_stats.get('test_bytes')})",
+        f"- Configuration : seq_len={seq_len}, batch={batch_size}x{grad_accum}, iso_params={iso_params}, window={args.local_window}, boundary_dropout={args.boundary_dropout}",
         f"- Ratio moyen BPE : {bytes_per_token:.3f} octets UTF-8 / token",
         "",
-        "| Modele | Params Total | Hors Emb. | Compression | Val BPB | Test BPB | Accent BPB | Bruit 5% BPB | Bruit 10% BPB | Octets/s | Temps (s) | VRAM (Mo) |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| Modele | Params Total | Hors Emb. | Compression | Val BPB | Test BPB | Accent BPB | Continuation BPB | Bruit 5% BPB | Bruit 10% BPB | Octets/s | Temps (s) | VRAM (Mo) |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in results:
         lines.append(
             f"| {r['model']} | {r['total_params']} | {r['non_emb_params']} | {r['compression_ratio']} | "
-            f"{r['val_bpb']} | {r['test_bpb']} | {r['accented_byte_bpb']} | {r['noise_5pct_bpb']} | "
+            f"{r['val_bpb']} | {r['test_bpb']} | {r['accented_byte_bpb']} | {r['continuation_bpb']} | {r['noise_5pct_bpb']} | "
             f"{r['noise_10pct_bpb']} | {r['throughput_bytes_per_s']} | {r['train_seconds']} | {r['peak_vram_mb']} |"
         )
     lines.extend(["", "## Echantillons de generation libre", ""])
@@ -503,21 +579,26 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Benchmark ablation GbeByte v0.1")
+    p = argparse.ArgumentParser(description="Benchmark ablation GbeByte v0.2")
     p.add_argument("--quick", action="store_true", help="Mode rapide CPU sur corpus synthetique")
     p.add_argument("--wiki-only", action="store_true", help="Desactive FineWeb-2 et utilise uniquement Wikipedia FR")
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda"])
     p.add_argument("--out-dir", type=str, default="results_gbebyte")
     p.add_argument("--zip-path", type=str, default="")
-    p.add_argument("--target-mb", type=float, default=80.0)
-    p.add_argument("--max-bytes-seen", type=int, default=12_000_000)
+    p.add_argument("--target-mb", type=float, default=100.0)
+    p.add_argument("--max-bytes-seen", type=int, default=48_000_000)
     p.add_argument("--d-model", type=int, default=384)
     p.add_argument("--n-layers", type=int, default=6)
     p.add_argument("--n-heads", type=int, default=6)
     p.add_argument("--d-ff", type=int, default=1024)
-    p.add_argument("--seq-len", type=int, default=512)
-    p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--seq-len", type=int, default=1024)
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--grad-accum", type=int, default=2)
     p.add_argument("--bpe-vocab", type=int, default=8192)
+    p.add_argument("--local-window", type=int, default=32)
+    p.add_argument("--boundary-dropout", type=float, default=0.15)
+    p.add_argument("--iso-params", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--time-match-bpe", action="store_true", help="Ajoute un run M0_BPE a temps GPU egal a M3A")
     p.add_argument("--lr", type=float, default=4e-4)
     p.add_argument("--seed", type=int, default=42)
     return p

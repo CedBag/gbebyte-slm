@@ -90,12 +90,23 @@ def dechunk_patches(
     return dechunked
 
 
+def _drop_candidate_boundaries(cand: torch.Tensor, p_drop: float, training: bool) -> torch.Tensor:
+    """Desactive aleatoirement certaines frontieres candidates durant l'entrainement."""
+    if (not training) or p_drop <= 0.0 or cand.size(1) <= 1:
+        return cand
+    keep = torch.rand_like(cand[:, 1:].float()) >= float(p_drop)
+    out = cand.clone()
+    out[:, 1:] = cand[:, 1:] & keep
+    return out
+
+
 class NaiveSpacePatcher(nn.Module):
     """Patcher naif pour la baseline M2_Byte_Patch_Flat (espace ASCII uniquement, sans Kpoli)."""
 
-    def __init__(self, max_patch_len: int = 8) -> None:
+    def __init__(self, max_patch_len: int = 8, boundary_dropout: float = 0.0) -> None:
         super().__init__()
         self.max_patch_len = int(max_patch_len)
+        self.boundary_dropout = float(boundary_dropout)
 
     def forward(
         self, x: torch.Tensor, h_local: torch.Tensor
@@ -104,6 +115,7 @@ class NaiveSpacePatcher(nn.Module):
         cand = torch.zeros(bsz, seq_len, device=x.device, dtype=torch.bool)
         if seq_len > 1:
             cand[:, 1:] = x[:, :-1] == 32  # Coupure uniquement apres espace ASCII
+        cand = _drop_candidate_boundaries(cand, self.boundary_dropout, self.training)
         start_mask = _apply_deterministic_max_len(cand, can_split=None, max_patch_len=self.max_patch_len)
         zero = h_local.sum() * 0.0
         comp_ratio = torch.tensor(float(seq_len), device=x.device, dtype=torch.float32) / start_mask.sum(dim=1).float().mean().clamp(min=1.0)
@@ -116,9 +128,10 @@ class DeterministicKpoliPatcher(nn.Module):
     is_cont_lut: torch.Tensor
     is_sep_lut: torch.Tensor
 
-    def __init__(self, max_patch_len: int = 8) -> None:
+    def __init__(self, max_patch_len: int = 8, boundary_dropout: float = 0.0) -> None:
         super().__init__()
         self.max_patch_len = int(max_patch_len)
+        self.boundary_dropout = float(boundary_dropout)
         self.register_buffer("is_cont_lut", torch.tensor(BYTE_IS_CONTINUATION, dtype=torch.bool))
         self.register_buffer("is_sep_lut", torch.tensor(BYTE_IS_SEPARATOR, dtype=torch.bool))
 
@@ -129,6 +142,7 @@ class DeterministicKpoliPatcher(nn.Module):
         cand = torch.zeros(bsz, seq_len, device=x.device, dtype=torch.bool)
         if seq_len > 1:
             cand[:, 1:] = self.is_sep_lut[x[:, :-1]]
+        cand = _drop_candidate_boundaries(cand, self.boundary_dropout, self.training)
         can_split = ~self.is_cont_lut[x]
         start_mask = _apply_deterministic_max_len(cand, can_split=can_split, max_patch_len=self.max_patch_len)
         zero = h_local.sum() * 0.0

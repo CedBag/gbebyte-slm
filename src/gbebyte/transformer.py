@@ -84,23 +84,47 @@ def apply_rotary_emb(
 
 
 class CausalSelfAttention(nn.Module):
-    """Attention multi-tetes strictement causale avec RoPE et SDPA."""
+    """Attention multi-tetes strictement causale avec RoPE et SDPA (globale ou fenetre locale)."""
+
+    _window_mask_cached: torch.Tensor
 
     def __init__(
-        self, d_model: int, n_heads: int, dropout: float = 0.0, max_seq_len: int = 2048
+        self,
+        d_model: int,
+        n_heads: int,
+        dropout: float = 0.0,
+        max_seq_len: int = 2048,
+        window_size: int | None = None,
     ) -> None:
         super().__init__()
         if d_model % n_heads != 0:
             raise ValueError(f"d_model ({d_model}) doit etre divisible par n_heads ({n_heads})")
+        if window_size is not None and window_size < 1:
+            raise ValueError(f"window_size doit etre >= 1, recu {window_size}")
         self.d_model = int(d_model)
         self.n_heads = int(n_heads)
         self.head_dim = d_model // n_heads
         self.dropout = float(dropout)
+        self.window_size = int(window_size) if window_size is not None else None
 
         self.qkv_proj = nn.Linear(d_model, 3 * d_model, bias=False)
         self.out_proj = nn.Linear(d_model, d_model, bias=False)
         self.resid_drop = nn.Dropout(dropout)
         self.rope = RotaryEmbedding(self.head_dim, max_seq_len=max_seq_len)
+        self.register_buffer("_window_mask_cached", torch.empty(0, dtype=torch.bool), persistent=False)
+
+    def _get_window_mask(self, seq_len: int, device: torch.device) -> torch.Tensor:
+        assert self.window_size is not None
+        if (
+            self._window_mask_cached.numel() == 0
+            or self._window_mask_cached.size(0) < seq_len
+            or self._window_mask_cached.device != device
+        ):
+            size = max(seq_len, 256)
+            pos = torch.arange(size, device=device)
+            diff = pos.unsqueeze(1) - pos.unsqueeze(0)
+            self._window_mask_cached = (diff >= 0) & (diff < self.window_size)
+        return self._window_mask_cached[:seq_len, :seq_len]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
@@ -114,20 +138,52 @@ class CausalSelfAttention(nn.Module):
         q, k = apply_rotary_emb(q, k, cos, sin)
 
         attn_drop = self.dropout if self.training else 0.0
-        out = F.scaled_dot_product_attention(q, k, v, dropout_p=attn_drop, is_causal=True)
+        if self.window_size is None:
+            out = F.scaled_dot_product_attention(q, k, v, dropout_p=attn_drop, is_causal=True)
+        else:
+            mask = self._get_window_mask(seq_len, x.device)
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=attn_drop, is_causal=False)
         out = out.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model)
         return self.resid_drop(self.out_proj(out))
+
+
+class LocalWindowAttention(CausalSelfAttention):
+    """Attention causale a fenetre glissante locale de taille W octets."""
+
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        window_size: int = 32,
+        dropout: float = 0.0,
+        max_seq_len: int = 2048,
+    ) -> None:
+        super().__init__(
+            d_model=d_model,
+            n_heads=n_heads,
+            dropout=dropout,
+            max_seq_len=max_seq_len,
+            window_size=window_size,
+        )
 
 
 class TransformerBlock(nn.Module):
     """Bloc Pre-Norm Transformer (RMSNorm + CausalSelfAttention + SwiGLU)."""
 
     def __init__(
-        self, d_model: int, n_heads: int, d_ff: int, dropout: float = 0.0, max_seq_len: int = 2048
+        self,
+        d_model: int,
+        n_heads: int,
+        d_ff: int,
+        dropout: float = 0.0,
+        max_seq_len: int = 2048,
+        window_size: int | None = None,
     ) -> None:
         super().__init__()
         self.norm1 = RMSNorm(d_model)
-        self.attn = CausalSelfAttention(d_model, n_heads, dropout=dropout, max_seq_len=max_seq_len)
+        self.attn = CausalSelfAttention(
+            d_model, n_heads, dropout=dropout, max_seq_len=max_seq_len, window_size=window_size
+        )
         self.norm2 = RMSNorm(d_model)
         self.ffn = SwiGLU(d_model, d_ff, dropout=dropout)
 
@@ -135,6 +191,28 @@ class TransformerBlock(nn.Module):
         x = x + self.attn(self.norm1(x))
         x = x + self.ffn(self.norm2(x))
         return x
+
+
+class LocalWindowTransformerBlock(TransformerBlock):
+    """Bloc local causal a fenetre glissante (O(L * W)) pour decodeur d'octets."""
+
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        d_ff: int,
+        window_size: int = 32,
+        dropout: float = 0.0,
+        max_seq_len: int = 2048,
+    ) -> None:
+        super().__init__(
+            d_model=d_model,
+            n_heads=n_heads,
+            d_ff=d_ff,
+            dropout=dropout,
+            max_seq_len=max_seq_len,
+            window_size=window_size,
+        )
 
 
 class CausalTransformerBackbone(nn.Module):
