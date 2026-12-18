@@ -1,0 +1,29 @@
+{
+  "timestamp": "2026-12-18 20:42:33",
+  "version": "0.3.0",
+  "device": "cuda",
+  "gpu_name": "Tesla T4",
+  "quick_mode": false,
+  "corpus": {
+    "source": "50% wikimedia/wikipedia:20231101.fr + 50% HuggingFaceFW/fineweb-2:fra_Latn",
+    "seed": 42,
+    "train_bytes": 100055338,
+    "val_bytes": 2111868,
+    "test_bytes": 2694387,
+    "docs_total": 8593
+  },
+  "bytes_per_bpe_token": 3.5891,
+  "d_model": 384,
+  "n_layers": 6,
+  "seq_len": 1024,
+  "batch_size": 8,
+  "grad_accum": 2,
+  "iso_params": true,
+  "pooling_mode": "cross_attn",
+  "unpool_k": 4,
+  "local_window_size": 32,
+  "boundary_dropout": 0.15,
+  "time_match_bpe": true,
+  "max_bytes_seen_target": 48000000,
+  "total_seconds": 3178.17
+}

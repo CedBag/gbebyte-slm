@@ -31,9 +31,9 @@ Cinq architectures sont évaluées à budget d'octets UTF-8 bruts comparables su
 
 ---
 
-## Résultats vérifiés `v0.2` (Kaggle Tesla T4, `iso-params`, `seq_len = 1024`, `48 Mo` vus)
+## Référence optimale 14M : Résultats vérifiés `v0.2` (Kaggle Tesla T4, `mean`, `seq_len = 1024`, `48 Mo` vus)
 
-Exécution complète en **`2 928,14 s` (`48 min 48 s`)** sur **Tesla T4** (`d_model = 384`, `n_layers = 6`, `seq_len = 1024`, `batch_size = 8`, `grad_accum = 2`, `local_window_size = 32`, `boundary_dropout = 0.15`, `iso_params = true`, `time_match_bpe = true`), corpus `50 % Wikipedia FR + 50 % FineWeb-2 FR` (`8 593` documents, `100,06 Mo` `Train` / `2,11 Mo` `Val` / `2,69 Mo` `Test`, `48,0 Mo` d'octets vus par modèle et `118,0 Mo` pour `M0_BPE_TimeMatched`, ratio BPE `3,589` octets/token). Voir le [rapport brut complet v0.2](docs/benchmarks_v02_kaggle.md), les [métadonnées JSON](docs/benchmarks_v02_metadata.json) et les [résultats CSV v0.2](docs/ablation_results_v02.csv) :
+Exécution complète en **`2 928,14 s` (`48 min 48 s`)** sur **Tesla T4** (`d_model = 384`, `n_layers = 6`, `seq_len = 1024`, `batch_size = 8`, `grad_accum = 2`, `pooling_mode = mean`, `local_d_ff = 384`, `local_window_size = 32`, `boundary_dropout = 0.15`, `iso_params = true`, `time_match_bpe = true`), corpus `50 % Wikipedia FR + 50 % FineWeb-2 FR` (`8 593` documents, `100,06 Mo` `Train` / `2,11 Mo` `Val` / `2,69 Mo` `Test`, `48,0 Mo` d'octets vus par modèle et `118,0 Mo` pour `M0_BPE_TimeMatched`, ratio BPE `3,589` octets/token). Voir le [rapport brut complet v0.2](docs/benchmarks_v02_kaggle.md), les [métadonnées JSON v0.2](docs/benchmarks_v02_metadata.json) et les [résultats CSV v0.2](docs/ablation_results_v02.csv) :
 
 | Modèle | Params Totaux | Hors Emb. | Compression | `Val BPB` | `Test BPB` | `Accented BPB` (`>=128`) | `Continuation BPB` (`10xx`) | Bruit 5 % BPB | Débit (`octets/s`) | Temps GPU (s) | VRAM (Mo) |
 |---|---|---|---|---|---|---|---|---|---|---|---|
@@ -52,7 +52,30 @@ Exécution complète en **`2 928,14 s` (`48 min 48 s`)** sur **Tesla T4** (`d_mo
 - **L'apport intrinsèque de Matrice-256 fait plus que doubler à `48 Mo` :** à nombre strictement identique de paramètres hors embedding (`13 579 392`), **`M3A_FaByte_Det` (`1,6345`)** creuse son écart face à **`M2_Byte_Patch_Flat` (`1,6532`)** de `-0,0079` (`v0.1`) à **`-0,0187` BPB** (`x2,37`), et bat **`M0_BPE_Baseline` (`1,6566`)** à quantité égale de texte lu (`48 Mo`).
 - **Efficacité réelle sur contexte long (`seq_len = 1024`) :** grâce à `LocalWindowAttention` (`w = 32`), **`M3A_FaByte_Det`** atteint **`1,97x` (`+97,3 %`) le débit d'inférence** de `M1_Byte_Naive` (`148 053,1` vs `75 036,1` octets/s), **`-38,2 %` de temps GPU** (`478,13 s` vs `773,34 s`) et **`-14,0 %` de VRAM pic** (`1 461,9` vs `1 699,1` Mo).
 - **`M3B_FaByte_Learned`** obtient les meilleurs scores des modèles à patches sur les accents (`1,7102`) et les octets de continuation UTF-8 (`0,7017` bit), avec une compression apprise de `3,718`.
-- **Critiques transparentes pour la suite :** (1) à temps GPU égal (`478,85 s`), **`M0_BPE_TimeMatched`** (`1,4214` BPB) lit `2,46x` plus de texte (`117,97 Mo`) en français propre, mais chute de **`+1,9186` BPB** dès 10 % de coquilles (`3,3400`) ; (2) **`M1_Byte_Naive`** (`1,5850`) reste devant `M3A` en précision pure (`-0,0495` BPB) car le *mean-pooling* intra-patch lisse les détails fins (chantier **`v0.3` : *cross-attention pooling* style BLT**) ; (3) l'avantage compétitif sans tokeniseur doit maintenant être mesuré en **Phase 2B (Fongbè + Yoruba + Français)**.
+- **Critiques transparentes pour la suite :** (1) à temps GPU égal (`478,85 s`), **`M0_BPE_TimeMatched`** (`1,4214` BPB) lit `2,46x` plus de texte (`117,97 Mo`) en français propre, mais chute de **`+1,9186` BPB** dès 10 % de coquilles (`3,3400`) ; (2) **`M1_Byte_Naive`** (`1,5850`) reste devant `M3A` en précision pure (`-0,0495` BPB) à cause du lissage par *mean-pooling* ; (3) l'avantage compétitif sans tokeniseur doit maintenant être mesuré en **Phase 2B (Fongbè + Yoruba + Français)**.
+
+---
+
+## Ablation négative documentée : `v0.3` Cross-Attention BLT (Kaggle Tesla T4, `unpool_k = 4`, `local_d_ff = 160`)
+
+Exécution contrôlée en **`3 178,17 s` (`52 min 58 s`)** sur **Tesla T4** dans les conditions exactes de `v0.2` (`seed = 42`, `100,06 Mo` corpus, `seq_len = 1024`, `48,0 Mo` vus). Voir le [rapport brut complet v0.3](docs/benchmarks_v03_kaggle.md), les [métadonnées JSON v0.3](docs/benchmarks_v03_metadata.json) et les [résultats CSV v0.3](docs/ablation_results_v03.csv) :
+
+| Modèle | Params Totaux | Hors Emb. | Compression | `Val BPB` | `Test BPB` | `Accented BPB` (`>=128`) | `Continuation BPB` (`10xx`) | Bruit 5 % BPB | Débit (`octets/s`) | Temps GPU (s) | VRAM (Mo) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `M0_BPE_Baseline` (`48 Mo`) | `13 767 552` | `10 621 824` | `3,589` | `1,6880` | `1,6567` | - | - | `2,6293` | `303 811,0` | **`196,39`** | **`805,5`** |
+| `M1_Byte_Naive` (`48 Mo`) | `14 260 608` | `14 162 304` | `1,000` | **`1,6066`** | **`1,5848`** | **`1,6178`** | **`0,6685`** | **`2,5545`** | `74 214,4` | `777,82` | `1 699,1` |
+| `M2_Byte_Patch_Flat` (`48 Mo`) | `13 703 832` | `13 605 528` | `5,084` | `1,7513` | `1,7206` | `1,8662` | `0,7765` | `2,7020` | `156 382,0` | `493,07` | `1 363,1` |
+| **`M3A_FaByte_Det`** (`48 Mo`) | `13 857 816` | `13 605 528` | `4,372` | `1,7224` | `1,6919` | `1,7564` | `0,7253` | `2,7077` | `142 265,6` | `540,56` | `1 796,2` |
+| `M0_BPE_TimeMatched` (`134 Mo`) | `13 767 552` | `10 621 824` | `3,589` | `1,4082` | `1,4024` | - | - | `2,5129` | **`303 768,9`** | `541,23` | `818,1` |
+| **`M3B_FaByte_Learned`** (`48 Mo`) | `14 152 730` | `13 900 442` | **`3,524`** | `1,7246` | `1,6956` | `1,7603` | `0,7481` | `2,7162` | `136 621,6` | `571,77` | `1 657,4` |
+
+![Ablation BPB et robustesse aux coquilles v0.3](https://raw.githubusercontent.com/CedBag/gbebyte-slm/main/docs/figures/fig1_v03_bpb_and_noise.png)
+
+![Débit d'inférence et fidélité multi-octets v0.3](https://raw.githubusercontent.com/CedBag/gbebyte-slm/main/docs/figures/fig2_v03_efficiency_and_accents.png)
+
+**Leçon scientifique de l'ablation `v0.3` :**
+- **Résultat négatif net à `14M` paramètres :** les baselines non-hiérarchiques reproduisent `v0.2` au dix-millième près (`M0` `1,6567` vs `1,6566` ; `M1` `1,5848` vs `1,5850`), mais `v0.3` (`cross_attn` + réduction `local_d_ff : 384 -> 160` et retrait du shortcut linéaire `dec_proj`) dégrade les trois modèles à patches (`M3A` `1,6345 -> 1,6919`, `+0,0574` BPB ; `M2` `1,6532 -> 1,7206`, `+0,0674` BPB) avec `+13,1 %` de temps GPU (`540,56 s`) et `+22,9 %` de VRAM (`1 796,2 Mo`). Le *mean pooling* `v0.2` (`local_d_ff = 384`) demeure donc la référence optimale à cette échelle.
+- **L'apport structurel Matrice-256 s'accentue encore :** à paramètres hors embedding strictement égaux (`13 605 528`), **`M3A_FaByte_Det`** porte son avance sur **`M2_Byte_Patch_Flat`** de `-0,0187` (`v0.2`) à **`-0,0287` BPB** global, **`-0,1098` BPB** sur les caractères multi-octets (`1,7564` vs `1,8662`) et **`-0,0512` BPB** sur les continuations `10xx` (`0,7253` vs `0,7765`). `M3B_FaByte_Learned` (`1,6956`) recolle à `+0,0037` BPB de `M3A` tout en apprenant une compression de `3,524`.
 
 ---
 
