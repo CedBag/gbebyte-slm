@@ -11,6 +11,7 @@ uv.lock
 .pytest_cache/
 data_cache/
 kaggle/retours/
+kaggle/pt/
 results/
 results_*/
 *.pt

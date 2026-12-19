@@ -2,7 +2,7 @@
 
 **Petit Modèle de Langage (SLM) Sans Tokeniseur fondé sur l'isomorphisme exact `1 Octet UTF-8 <-> 1 Du de Matrice-256`**
 
-> **Statut :** Prototype de recherche Phase 2A en cours d'expérimentation GPU (premiers résultats reproductibles vérifiés sur Kaggle Tesla T4 `v0.1`).
+> **Statut :** Prototype de recherche Phase 2A/2B+ avec résultats vérifiés sur GPU Kaggle Tesla T4 (`v0.1` à `v0.5`, jusqu'à **~50M paramètres** en Français + Yoruba + Fongbè, checkpoint FP16 `94,4 Mio` inférable sur CPU).
 > Compagnon de [Matrice-256 / bokono](https://github.com/CedBag/matrice-256), construit au-dessus du package PyPI `bokono>=4.3.0` (`pip install bokono`).
 > *Origine du nom :* **Gbè** (premier Kpoli canonique `0000` et mot fongbè désignant la vie / la parole / le langage) + **Byte** (l'octet universel de 8 bits = 1 Du sur `16 x 16 = 256` états).
 
@@ -28,6 +28,33 @@ Cinq architectures sont évaluées à budget d'octets UTF-8 bruts comparables su
 3. `M2_Byte_Patch_Flat` : Architecture hiérarchique ~4x avec embedding octet standard et patching naïf sur espace.
 4. `M3A_FaByte_Det` (Version A) : `FaByteEmbedding` plein rang + `Conv1D` causale `k=4` + patching déterministe protégé par Kpoli gauche (`i not in {8..11}`).
 5. `M3B_FaByte_Learned` (Version B) : Même socle Fâ + routeur dynamique appris style H-Net avec perte de ratio et garde-fou Kpoli gauche.
+
+---
+
+## Résultats vérifiés Phase 2B+ (`v0.5` : Passage à l'échelle 50M Trilingue FR + Yoruba + Fongbè, Kaggle Tesla T4)
+
+Exécution complète en **`5 720,4 s` (`1 h 35 min 20 s`)** sur **Tesla T4** (`d_model = 640`, `n_layers = 8`, `n_heads = 10`, `d_ff = 1792`, `bpe_vocab = 16 384`, `pooling_mode = gated` via `LightweightGatedPooler + PositionModulatedDechunk`, `grad_checkpoint = True`, `seq_len = 1024`, `batch_size = 4 x 4`, `64,0 Mo` d'octets vus par modèle) sur `13 846` documents officiels filtrés (`wikimedia/wikipedia` FR/YO/FON, `HuggingFaceFW/fineweb-2` `fra_Latn`/`yor_Latn`/`fon_Latn`, `masakhane/masakhanews` `yor` ; `1 007` documents bruités rejetés). Voir le [rapport brut complet v0.5](docs/benchmarks_v05_50m_kaggle.md), les [métadonnées JSON v0.5](docs/benchmarks_v05_50m_metadata.json) et les [résultats CSV v0.5](docs/ablation_results_v05_50m.csv).
+
+**Taxe BPE 16k mesurée sur les langues africaines :** `M0_BPE_FR_Transfer` (`16 384` tokens) chute de `4,0436` octets/token en français à **`1,6831` en yoruba (`2,40x` plus de tokens)** et **`1,5463` en fongbè (`2,62x` plus de tokens)**, contre `3,7875` / `4,1454` / `3,7322` pour `M0_BPE_Trilingual`.
+
+| Modèle | Params Totaux | Hors Emb. | Comp. | `Val BPB` | `Macro BPB` | `FR BPB` | `YO BPB` | `FON BPB` | `Accent BPB` (`>=128`) | `Cont. BPB` (`10xx`) | Bruit 5 % BPB | Débit (`octets/s`) | Temps GPU (s) | VRAM (Mo) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `M0_BPE_FR_Transfer` (`64 Mo`) | `51 128 960` | `40 643 200` | `2,169` | `1,3878*` | **`1,5056`** | `1,7170` | **`1,6093`** | **`1,1906`** | - | - | **`2,3609`** | `44 766,2` | `1 525,12` | `1 302,2` |
+| `M0_BPE_Trilingual` (`64 Mo`) | `51 128 960` | `40 643 200` | `3,877` | `1,5236` | `1,5221` | `1,7012` | `1,6419` | `1,2232` | - | - | `2,4098` | **`78 030,6`** | **`956,21`** | **`1 116,1`** |
+| `M2_Byte_Patch_Flat` (`64 Mo`) | `49 062 080` | `48 898 240` | `4,977` | `1,5294` | `1,5678` | `1,6975` | `1,6667` | `1,3390` | `0,8759` | `0,4136` | `2,4328` | `57 654,7` | `1 508,28` | `1 394,2` |
+| **`M3A_FaByte_Det`** (`64 Mo`) | `49 482 560` | `48 898 240` | `4,431` | **`1,5129`** | `1,5573` | **`1,6854`** | `1,6661` | `1,3205` | **`0,8533`** | **`0,4012`** | `2,4498` | `51 668,7` | `1 615,57` | `1 468,1` |
+
+*\*Note méthodologique : le `Val BPB = 1,3878` de `M0_BPE_FR_Transfer` reflète l'usage de `bpt_train` (`2,1686`) sur `val.bin` (`1/3 FR, 1/3 YO, 1/3 FON`) au lieu de la fertilité exacte du split val (~`2,016`) ; en revanche `Macro BPB` (`1,5056`) et tous les scores `Test` par langue utilisent la fertilité exacte mesurée sur chaque langue.*
+
+![Ablation Trilingue 50M FR / Yoruba / Fongbè BPB par langue v0.5](https://raw.githubusercontent.com/CedBag/gbebyte-slm/main/docs/figures/fig1_v05_50m_trilingual_bpb.png)
+
+![Débit d'inférence et fidélité multi-octets v0.5 50M](https://raw.githubusercontent.com/CedBag/gbebyte-slm/main/docs/figures/fig2_v05_50m_efficiency_and_accents.png)
+
+**Principaux enseignements du passage à l'échelle 50M (`v0.5`) :**
+- **Plus forte pente de scaling et victoire en Français :** en passant de `14M` (`v0.4`) à `50M` (`v0.5`), `M3A_FaByte_Det` gagne **`-0,1270` Macro BPB** (`1,6843 -> 1,5573`, contre `-0,0978` pour `M0_BPE_Trilingual`), réduit de **`-45,3 %`** son écart face au BPE trilingue (`+0,0644 -> +0,0352`), passe **1er sur 4 en français (`1,6854`)** ainsi qu'en `Val BPB` face à `M0_BPE_Trilingual` (`1,5129` vs `1,5236`), et libère **`+20,3 %`** de paramètres actifs hors embedding (`48,90M` vs `40,64M` pour le BPE 16k dont `20,5 %` des poids sont figés dans la table de tokens).
+- **Validation de `LightweightGatedPooler + PositionModulatedDechunk` :** l'erreur de `M3A` sur les octets accentués/tonals (`>=128`) chute de **`1,0315` (`v0.4 mean`) à `0,8533` (`-0,1782` BPB)** et les continuations `10xx` descendent à **`0,4012`**, dépassant `M2` sur ces deux métriques (`-0,0226` et `-0,0124` BPB).
+- **5 victoires sur 5 pour Matrice-256 :** à paramètres hors embedding strictement égaux (`48 898 240`), `M3A_FaByte_Det` bat `M2_Byte_Patch_Flat` sur les **8 métriques propres sur 8** (`Val -0,0165`, `Macro -0,0105`, `FR -0,0121`, `YO -0,0006`, `FON -0,0185`, `ASCII -0,0147`, `Accent -0,0226`, `Cont -0,0124`).
+- **Inversion de débit et empreinte VRAM maîtrisée :** `--grad-checkpoint` maintient le `50M` à **`1 468,1 Mo` de VRAM** (`-8,4 %` sous le `14M` `v0.4`), et `M3A` (`51 668,7` octets/s) devient **`+15,4 %` plus rapide en évaluation que `M0_BPE_FR_Transfer` (`44 766,2` octets/s)**. Sur `64 Mo`, `M3A` termine à `train = 1,5181` vs `val = 1,5129` (**zéro surapprentissage**), confirmant que le modèle `50M` reste sous-entraîné et dispose d'une importante marge sur un pré-entraînement prolongé (`v0.6`). Le checkpoint FP16 (`94,42 Mio`) est inférable en local sur CPU via `python -m gbebyte.infer` (chargement `0,62 s`, `~15,4` octets/s sans KV-cache, `0` octet UTF-8 interne cassé en FR/YO/FON).
 
 ---
 

@@ -1,0 +1,78 @@
+{
+  "timestamp": "2026-12-19 01:10:21",
+  "version": "0.5.0",
+  "task": "african_trilingual",
+  "device": "cuda",
+  "gpu_name": "Tesla T4",
+  "quick_mode": false,
+  "corpus": {
+    "source": "african_trilingual_official (FR: wiki+fw2 | YO: masakhanews+fw2+wiki | FON: fw2+wiki)",
+    "seed": 42,
+    "train_bytes": 71724454,
+    "val_bytes": 2826579,
+    "test_bytes": 2882287,
+    "docs_total": 13846,
+    "per_language": {
+      "fr": {
+        "docs_kept": 2477,
+        "docs_rejected": 0,
+        "train_bytes": 31449100,
+        "val_bytes": 1048521,
+        "test_bytes": 1077385
+      },
+      "yo": {
+        "docs_kept": 9043,
+        "docs_rejected": 1001,
+        "train_bytes": 30558908,
+        "val_bytes": 1541352,
+        "test_bytes": 1455628
+      },
+      "fon": {
+        "docs_kept": 2326,
+        "docs_rejected": 6,
+        "train_bytes": 6809051,
+        "val_bytes": 234795,
+        "test_bytes": 346496
+      }
+    }
+  },
+  "bytes_per_bpe_token": 3.8766,
+  "bpe_fertility": {
+    "fr_transfer": {
+      "train": 2.1686,
+      "test_fr": 4.0436,
+      "test_yo": 1.6831,
+      "test_fon": 1.5463
+    },
+    "trilingual": {
+      "train": 3.8766,
+      "test_fr": 3.7875,
+      "test_yo": 4.1454,
+      "test_fon": 3.7322
+    }
+  },
+  "d_model": 640,
+  "n_layers": 8,
+  "n_heads": 10,
+  "d_ff": 1792,
+  "bpe_vocab": 16384,
+  "seq_len": 1024,
+  "batch_size": 4,
+  "grad_accum": 4,
+  "iso_params": true,
+  "pooling_mode": "gated",
+  "unpool_k": 4,
+  "local_window_size": 32,
+  "boundary_dropout": 0.15,
+  "grad_checkpoint": true,
+  "models_selected": [
+    "M0_BPE_FR_Transfer",
+    "M0_BPE_Trilingual",
+    "M2_Byte_Patch_Flat",
+    "M3A_FaByte_Det"
+  ],
+  "checkpoint_path": "/kaggle/working/gbebyte_50m_m3a_fp16.pt",
+  "time_match_bpe": false,
+  "max_bytes_seen_target": 64000000,
+  "total_seconds": 5720.4
+}
