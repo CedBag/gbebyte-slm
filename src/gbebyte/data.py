@@ -151,6 +151,59 @@ def _is_clean_yoruba(txt: str) -> bool:
     return (diac_hits / float(len(txt))) >= 0.05
 
 
+def _deduplicate_paragraphs(
+    txt: str, seen_paragraphs: set[bytes], min_para_len: int = 40
+) -> tuple[str, int, int]:
+    """Supprime les paragraphes deja vus dans des documents precedents."""
+    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    kept: list[str] = []
+    dropped_count = 0
+    for ln in lines:
+        if len(ln) >= min_para_len:
+            norm = re.sub(r"\s+", " ", ln.lower()).encode("utf-8", errors="ignore")
+            h = hashlib.sha256(norm).digest()[:16]
+            if h in seen_paragraphs:
+                dropped_count += 1
+                continue
+            seen_paragraphs.add(h)
+        kept.append(ln)
+    cleaned = "\n".join(kept).strip()
+    if txt.endswith("\n\n") and cleaned:
+        cleaned += "\n\n"
+    return cleaned, len(kept), dropped_count
+
+
+def _doc_word_shingles(txt: str, k: int = 5) -> set[bytes]:
+    """Calcule les empreintes 8 octets de k-shingles lexicaux normalises."""
+    raw_words = [w.strip(".,;:!?\"'()[]{}-") for w in txt.lower().split()]
+    words = [w for w in raw_words if w]
+    if len(words) < k:
+        return set()
+    shingles: set[bytes] = set()
+    for idx in range(len(words) - k + 1):
+        gram = " ".join(words[idx : idx + k]).encode("utf-8", errors="ignore")
+        shingles.add(hashlib.sha256(gram).digest()[:8])
+    return shingles
+
+
+def _has_excessive_internal_repetition(txt: str) -> bool:
+    """Detecte les textes degeneres ou extremement repetitifs."""
+    raw_words = [w.strip(".,;:!?\"'()[]{}-") for w in txt.lower().split()]
+    words = [w for w in raw_words if w]
+    if len(words) >= 30 and (len(set(words)) / float(len(words))) < 0.20:
+        return True
+    return False
+
+
+_JW_MARKERS = ("jehovah", "jw.org", "watchtower", "wol.jw.org")
+
+
+def _is_jw_boilerplate(txt: str) -> bool:
+    """Detecte les modeles explicites de textes religieux repetitifs JW/Watchtower."""
+    low = txt.lower()
+    return any(marker in low for marker in _JW_MARKERS)
+
+
 def _doc_split_bucket_trilingual(doc_bytes: bytes) -> str:
     """Split deterministe SHA-256 pour corpus trilingue (90% train / 5% val / 5% test)."""
     digest = hashlib.sha256(doc_bytes).digest()
@@ -357,11 +410,21 @@ def prepare_african_trilingual_corpus(
         target_bytes: int,
         sources: list[tuple[str, str, bool]],
         filter_fn: Any | None,
-    ) -> tuple[dict[str, bytes], int, int]:
+        enable_dedup: bool = False,
+        shingle_overlap_threshold: float = 0.55,
+        max_jw_docs: int | None = None,
+        min_cleaned_len: int = 100,
+    ) -> tuple[dict[str, bytes], dict[str, int]]:
         splits = {"train": bytearray(), "val": bytearray(), "test": bytearray()}
         seen: set[bytes] = set()
+        seen_paragraphs: set[bytes] = set()
+        seen_shingles: set[bytes] = set()
         docs_kept = 0
         docs_rejected = 0
+        docs_dedup_rejected = 0
+        docs_domain_capped = 0
+        paragraphs_deduped = 0
+        jw_kept = 0
         total_collected = 0
 
         iters: list[tuple[str, Iterator[str] | None]] = []
@@ -378,6 +441,55 @@ def prepare_african_trilingual_corpus(
             except Exception:
                 continue
 
+        def _process_candidate(doc: str) -> None:
+            nonlocal docs_kept, docs_rejected, docs_dedup_rejected, docs_domain_capped
+            nonlocal paragraphs_deduped, jw_kept, total_collected
+            if filter_fn is not None and not filter_fn(doc):
+                docs_rejected += 1
+                return
+
+            cleaned = doc
+            if enable_dedup:
+                if _has_excessive_internal_repetition(cleaned):
+                    docs_dedup_rejected += 1
+                    return
+                if max_jw_docs is not None and _is_jw_boilerplate(cleaned) and jw_kept >= max_jw_docs:
+                    docs_domain_capped += 1
+                    return
+
+                shingles = _doc_word_shingles(cleaned, k=5)
+                if len(shingles) >= 8:
+                    hits = sum(1 for s in shingles if s in seen_shingles)
+                    if (hits / float(len(shingles))) >= shingle_overlap_threshold:
+                        docs_dedup_rejected += 1
+                        return
+
+                cleaned_p, kept_cnt, drop_cnt = _deduplicate_paragraphs(cleaned, seen_paragraphs, min_para_len=40)
+                paragraphs_deduped += drop_cnt
+                total_paras = kept_cnt + drop_cnt
+                if drop_cnt > 0 and total_paras > 0 and (drop_cnt / float(total_paras)) > 0.70:
+                    docs_dedup_rejected += 1
+                    return
+                if len(cleaned_p.strip()) < min_cleaned_len or _has_excessive_internal_repetition(cleaned_p):
+                    docs_dedup_rejected += 1
+                    return
+                cleaned = cleaned_p
+                if len(seen_shingles) < 2_500_000 and shingles:
+                    seen_shingles.update(shingles)
+
+            doc_b = cleaned.encode("utf-8", errors="ignore")
+            h = hashlib.sha256(doc_b).digest()[:16]
+            if h in seen:
+                docs_dedup_rejected += 1
+                return
+            seen.add(h)
+            if max_jw_docs is not None and _is_jw_boilerplate(cleaned):
+                jw_kept += 1
+            sp = _doc_split_bucket_trilingual(doc_b)
+            splits[sp].extend(doc_b)
+            total_collected += len(doc_b)
+            docs_kept += 1
+
         if lang == "fr" and len(iters) >= 2:
             turn = 0
             active = list(iters)
@@ -391,18 +503,7 @@ def prepare_african_trilingual_corpus(
                     active.pop(idx)
                     continue
                 turn += 1
-                if filter_fn is not None and not filter_fn(doc):
-                    docs_rejected += 1
-                    continue
-                doc_b = doc.encode("utf-8", errors="ignore")
-                h = hashlib.sha256(doc_b).digest()[:16]
-                if h in seen:
-                    continue
-                seen.add(h)
-                sp = _doc_split_bucket_trilingual(doc_b)
-                splits[sp].extend(doc_b)
-                total_collected += len(doc_b)
-                docs_kept += 1
+                _process_candidate(doc)
         else:
             for _, it in iters:
                 if total_collected >= target_bytes or it is None:
@@ -410,32 +511,28 @@ def prepare_african_trilingual_corpus(
                 for doc in it:
                     if total_collected >= target_bytes:
                         break
-                    if filter_fn is not None and not filter_fn(doc):
-                        docs_rejected += 1
-                        continue
-                    doc_b = doc.encode("utf-8", errors="ignore")
-                    h = hashlib.sha256(doc_b).digest()[:16]
-                    if h in seen:
-                        continue
-                    seen.add(h)
-                    sp = _doc_split_bucket_trilingual(doc_b)
-                    splits[sp].extend(doc_b)
-                    total_collected += len(doc_b)
-                    docs_kept += 1
+                    _process_candidate(doc)
 
         if total_collected == 0:
             raise RuntimeError(f"Aucune donnee propre collectee pour la langue '{lang}'")
         for sp in ("train", "val", "test"):
             (out / f"{sp}_{lang}.bin").write_bytes(bytes(splits[sp]))
-        return {sp: bytes(splits[sp]) for sp in ("train", "val", "test")}, docs_kept, docs_rejected
+        lang_counts = {
+            "docs_kept": docs_kept,
+            "docs_rejected": docs_rejected,
+            "docs_dedup_rejected": docs_dedup_rejected,
+            "docs_domain_capped": docs_domain_capped,
+            "paragraphs_deduped": paragraphs_deduped,
+        }
+        return {sp: bytes(splits[sp]) for sp in ("train", "val", "test")}, lang_counts
 
-    fr_splits, fr_kept, fr_rej = _collect_filtered_lang(
+    fr_splits, fr_counts = _collect_filtered_lang(
         "fr",
         int(target_fr_mb * 1024 * 1024),
         [("wikimedia/wikipedia", "20231101.fr", False), ("HuggingFaceFW/fineweb-2", "fra_Latn", False)],
         filter_fn=None,
     )
-    yo_splits, yo_kept, yo_rej = _collect_filtered_lang(
+    yo_splits, yo_counts = _collect_filtered_lang(
         "yo",
         int(target_yo_mb * 1024 * 1024),
         [
@@ -444,8 +541,12 @@ def prepare_african_trilingual_corpus(
             ("wikimedia/wikipedia", "20231101.yo", False),
         ],
         filter_fn=_is_clean_yoruba,
+        enable_dedup=True,
+        shingle_overlap_threshold=0.65,
+        max_jw_docs=None,
+        min_cleaned_len=150,
     )
-    fon_splits, fon_kept, fon_rej = _collect_filtered_lang(
+    fon_splits, fon_counts = _collect_filtered_lang(
         "fon",
         int(target_fon_mb * 1024 * 1024),
         [
@@ -453,14 +554,20 @@ def prepare_african_trilingual_corpus(
             ("wikimedia/wikipedia", "20231101.fon", False),
         ],
         filter_fn=_is_clean_fongbe,
+        enable_dedup=True,
+        shingle_overlap_threshold=0.55,
+        max_jw_docs=200,
+        min_cleaned_len=100,
     )
 
     per_lang_splits = {"fr": fr_splits, "yo": yo_splits, "fon": fon_splits}
+    per_lang_counts = {"fr": fr_counts, "yo": yo_counts, "fon": fon_counts}
+    train_weights = {"fr": 0.42, "yo": 0.38, "fon": 0.20}
     target_train_total = int((target_fr_mb + target_yo_mb + target_fon_mb) * 0.90 * 1024 * 1024)
     raw_train_total = sum(len(per_lang_splits[k]["train"]) for k in ("fr", "yo", "fon"))
     train_bytes = _interleave_language_blocks(
         {k: per_lang_splits[k]["train"] for k in ("fr", "yo", "fon")},
-        {"fr": 0.40, "yo": 0.35, "fon": 0.25},
+        train_weights,
         target_bytes=max(raw_train_total, target_train_total),
         block_size=4096,
     )
@@ -484,33 +591,21 @@ def prepare_african_trilingual_corpus(
 
     stats = {
         "source": "african_trilingual_official (FR: wiki+fw2 | YO: masakhanews+fw2+wiki | FON: fw2+wiki)",
+        "dedup_version": "v0.6",
         "seed": seed,
+        "train_weights": train_weights,
         "train_bytes": len(train_bytes),
         "val_bytes": len(val_bytes),
         "test_bytes": len(test_bytes),
-        "docs_total": fr_kept + yo_kept + fon_kept,
+        "docs_total": sum(per_lang_counts[lk]["docs_kept"] for lk in ("fr", "yo", "fon")),
         "per_language": {
-            "fr": {
-                "docs_kept": fr_kept,
-                "docs_rejected": fr_rej,
-                "train_bytes": len(fr_splits["train"]),
-                "val_bytes": len(fr_splits["val"]),
-                "test_bytes": len(fr_splits["test"]),
-            },
-            "yo": {
-                "docs_kept": yo_kept,
-                "docs_rejected": yo_rej,
-                "train_bytes": len(yo_splits["train"]),
-                "val_bytes": len(yo_splits["val"]),
-                "test_bytes": len(yo_splits["test"]),
-            },
-            "fon": {
-                "docs_kept": fon_kept,
-                "docs_rejected": fon_rej,
-                "train_bytes": len(fon_splits["train"]),
-                "val_bytes": len(fon_splits["val"]),
-                "test_bytes": len(fon_splits["test"]),
-            },
+            lk: {
+                **per_lang_counts[lk],
+                "train_bytes": len(per_lang_splits[lk]["train"]),
+                "val_bytes": len(per_lang_splits[lk]["val"]),
+                "test_bytes": len(per_lang_splits[lk]["test"]),
+            }
+            for lk in ("fr", "yo", "fon")
         },
     }
     stats_path.write_text(json.dumps(stats, indent=2), encoding="utf-8")

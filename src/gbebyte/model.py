@@ -269,6 +269,187 @@ class GbeByteSLM(nn.Module):
             "non_emb_params": int(total - emb),
         }
 
+    @staticmethod
+    def _sample_next_token(next_logits: torch.Tensor, temperature: float, top_k: int) -> torch.Tensor:
+        logits_f = next_logits.float()
+        if temperature <= 0.0:
+            return torch.argmax(logits_f, dim=-1, keepdim=True)
+        scaled = logits_f / float(temperature)
+        if top_k > 0 and top_k < scaled.size(-1):
+            vals, _ = torch.topk(scaled, top_k, dim=-1)
+            cutoff = vals[:, -1].unsqueeze(-1)
+            scaled = scaled.masked_fill(scaled < cutoff, float("-inf"))
+        probs = F.softmax(scaled, dim=-1)
+        return torch.multinomial(probs, num_samples=1)
+
+    def _resolve_output_weight(self) -> torch.Tensor:
+        if self.lm_head is not None:
+            return self.lm_head.weight
+        if self.token_emb is not None:
+            return self.token_emb.weight
+        assert self.byte_emb is not None
+        return self.byte_emb.weight
+
+    def _patcher_step(
+        self,
+        next_id: torch.Tensor,
+        h_t: torch.Tensor,
+        prev_byte: torch.Tensor,
+        prev_h: torch.Tensor,
+        run_len: int,
+    ) -> tuple[bool, torch.Tensor | None]:
+        """Determine en O(1) si next_id ouvre un nouveau patch en mode eval()."""
+        arch = self.config.arch_type
+        if arch == "byte_patch_flat":
+            cand = bool((prev_byte[0, 0] == 32).item())
+            return cand or (run_len >= self.patcher.max_patch_len), None
+        if arch == "fabyte_det":
+            cand = bool(self.patcher.is_sep_lut[prev_byte[0, 0]].item())
+            can_split = not bool(self.patcher.is_non_splittable_lut[next_id[0, 0]].item())
+            return (cand or (run_len >= self.patcher.max_patch_len)) and can_split, None
+
+        # LearnedHNetKpoliPatcher
+        q = F.normalize(self.patcher.w_q(h_t).float(), dim=-1, eps=1e-6)
+        k_prev = F.normalize(self.patcher.w_k(prev_h).float(), dim=-1, eps=1e-6)
+        cos_sim = (q * k_prev).sum(dim=-1)
+        logits = self.patcher.logit_scale * (1.0 - cos_sim) + self.patcher.logit_bias
+        p_t = torch.sigmoid(logits)
+        allowed_t = (~self.patcher.is_non_splittable_lut[next_id]).to(torch.bool)
+        p_guarded = p_t * allowed_t.to(p_t.dtype)
+        is_start_t = (p_guarded >= 0.5) & allowed_t
+        conf = torch.where(is_start_t, p_guarded, 1.0 - p_guarded)
+        ste_scale = (conf + (1.0 - conf).detach()).to(h_t.dtype)
+        return bool(is_start_t[0, 0].item()), ste_scale
+
+    def _generate_non_hierarchical_cached(
+        self,
+        prompt_ids: torch.Tensor,
+        max_new_tokens: int,
+        temperature: float,
+        top_k: int,
+    ) -> torch.Tensor:
+        if self.token_emb is not None:
+            in_weight = self.token_emb.weight
+        else:
+            assert self.byte_emb is not None
+            in_weight = self.byte_emb.weight
+        out_weight = in_weight if self.lm_head is None else self.lm_head.weight
+
+        e_in = F.embedding(prompt_ids, in_weight)
+        h_out, backbone_kv = self.backbone(e_in, kv_cache=None, use_cache=True)
+        next_id = self._sample_next_token(F.linear(h_out[:, -1, :], out_weight), temperature, top_k)
+        generated = [prompt_ids, next_id]
+
+        for _ in range(max_new_tokens - 1):
+            e_t = F.embedding(next_id, in_weight)
+            h_t, backbone_kv = self.backbone(e_t, kv_cache=backbone_kv, use_cache=True)
+            next_id = self._sample_next_token(F.linear(h_t[:, -1, :], out_weight), temperature, top_k)
+            generated.append(next_id)
+        return torch.cat(generated, dim=1)
+
+    def _generate_hierarchical_cached(
+        self,
+        prompt_ids: torch.Tensor,
+        max_new_tokens: int,
+        temperature: float,
+        top_k: int,
+    ) -> torch.Tensor:
+        assert self.byte_emb is not None
+        byte_weight = self.byte_emb.weight
+        out_weight = byte_weight if self.lm_head is None else self.lm_head.weight
+
+        e_in = F.embedding(prompt_ids, byte_weight)
+        h, emb_conv_state = self.byte_emb.apply_local_conv_with_state(e_in, None)
+        enc_conv_states: list[torch.Tensor] = []
+        for blk in self.local_encoder:
+            assert isinstance(blk, CausalConvSwiGLUBlock)
+            h, st = blk.forward_with_state(h, None)
+            enc_conv_states.append(st)
+
+        start_mask, ste_scale, _, _ = self.patcher(prompt_ids, h)
+        if self.gated_pooler is not None and self.gated_dechunk is not None:
+            latent_in, patch_id, mask_bool, intra_pos = self.gated_pooler(h, start_mask, self.bos_patch)
+            latent_out, backbone_kv = self.backbone(latent_in, kv_cache=None, use_cache=True)
+            h_dec = h + self.gated_dechunk(latent_out, patch_id, intra_pos, ste_scale=ste_scale)
+        else:
+            assert self.dec_proj is not None
+            latent_in, patch_id, mask_bool = pool_and_shift_patches(h, start_mask, self.bos_patch)
+            latent_out, backbone_kv = self.backbone(latent_in, kv_cache=None, use_cache=True)
+            dechunked = dechunk_patches(latent_out, patch_id, ste_scale=ste_scale)
+            h_dec = h + self.dec_proj(dechunked)
+
+        dec_conv_states: list[torch.Tensor | None] = []
+        dec_win_kvs: list[tuple[torch.Tensor, torch.Tensor] | None] = []
+        for blk in self.local_decoder:
+            if isinstance(blk, CausalConvSwiGLUBlock):
+                h_dec, st = blk.forward_with_state(h_dec, None)
+                dec_conv_states.append(st)
+                dec_win_kvs.append(None)
+            else:
+                h_dec, kv = blk(h_dec, kv_cache=None, use_cache=True)
+                dec_conv_states.append(None)
+                dec_win_kvs.append(kv)
+
+        h_dec = self.norm_final(h_dec)
+        next_id = self._sample_next_token(F.linear(h_dec[:, -1, :], out_weight), temperature, top_k)
+        generated = [prompt_ids, next_id]
+
+        last_start_idx = int(torch.nonzero(mask_bool[0], as_tuple=False)[-1].item())
+        cur_patch_h = h[:, last_start_idx:, :]
+        run_len = int(prompt_ids.size(1) - last_start_idx)
+        prev_byte = prompt_ids[:, -1:]
+        prev_h = h[:, -1:, :]
+        last_latent_out = latent_out[:, -1:, :]
+
+        for _ in range(max_new_tokens - 1):
+            e_t = F.embedding(next_id, byte_weight)
+            h_t, emb_conv_state = self.byte_emb.apply_local_conv_with_state(e_t, emb_conv_state)
+            for idx, blk in enumerate(self.local_encoder):
+                assert isinstance(blk, CausalConvSwiGLUBlock)
+                h_t, enc_conv_states[idx] = blk.forward_with_state(h_t, enc_conv_states[idx])
+
+            is_start, ste_scale_t = self._patcher_step(next_id, h_t, prev_byte, prev_h, run_len)
+            if is_start:
+                if self.gated_pooler is not None:
+                    closed_patch = self.gated_pooler.pool_single_patch(cur_patch_h)
+                else:
+                    closed_patch = cur_patch_h.mean(dim=1, keepdim=True)
+                last_latent_out, backbone_kv = self.backbone(closed_patch, kv_cache=backbone_kv, use_cache=True)
+                cur_patch_h = h_t
+                run_len = 1
+                intra_pos_t = 0
+            else:
+                cur_patch_h = torch.cat([cur_patch_h, h_t], dim=1)
+                intra_pos_t = min(run_len, self.config.max_intra_pos - 1)
+                run_len += 1
+
+            if self.gated_dechunk is not None:
+                h_dec_t = h_t + self.gated_dechunk.dechunk_single_step(
+                    last_latent_out, intra_pos_t, ste_scale=ste_scale_t
+                )
+            else:
+                assert self.dec_proj is not None
+                dechunk_in = (
+                    last_latent_out
+                    if ste_scale_t is None
+                    else last_latent_out * ste_scale_t.view(1, 1, 1).to(last_latent_out.dtype)
+                )
+                h_dec_t = h_t + self.dec_proj(dechunk_in)
+
+            for idx, blk in enumerate(self.local_decoder):
+                if isinstance(blk, CausalConvSwiGLUBlock):
+                    h_dec_t, dec_conv_states[idx] = blk.forward_with_state(h_dec_t, dec_conv_states[idx])
+                else:
+                    h_dec_t, dec_win_kvs[idx] = blk(h_dec_t, kv_cache=dec_win_kvs[idx], use_cache=True)
+
+            h_dec_t = self.norm_final(h_dec_t)
+            prev_byte = next_id
+            prev_h = h_t
+            next_id = self._sample_next_token(F.linear(h_dec_t[:, -1, :], out_weight), temperature, top_k)
+            generated.append(next_id)
+
+        return torch.cat(generated, dim=1)
+
     @torch.no_grad()
     def generate(
         self,
@@ -276,28 +457,44 @@ class GbeByteSLM(nn.Module):
         max_new_tokens: int = 64,
         temperature: float = 0.8,
         top_k: int = 40,
+        use_cache: bool = True,
     ) -> torch.Tensor:
-        """Generation autorégressive causalement alignee sur max_seq_len."""
+        """Generation autoregressive causalement alignee (avec KV-cache hierarchique exact)."""
         was_training = self.training
         self.eval()
+        if max_new_tokens <= 0:
+            out = prompt_ids.clone()
+        elif (
+            use_cache
+            and prompt_ids.size(1) >= 1
+            and (prompt_ids.size(1) + max_new_tokens) <= self.config.max_seq_len
+        ):
+            if not self.is_hierarchical:
+                out = self._generate_non_hierarchical_cached(prompt_ids, max_new_tokens, temperature, top_k)
+            elif prompt_ids.size(0) == 1 and self.config.pooling_mode in ("mean", "gated"):
+                out = self._generate_hierarchical_cached(prompt_ids, max_new_tokens, temperature, top_k)
+            else:
+                out = self._generate_uncached(prompt_ids, max_new_tokens, temperature, top_k)
+        else:
+            out = self._generate_uncached(prompt_ids, max_new_tokens, temperature, top_k)
+
+        if was_training:
+            self.train()
+        return out
+
+    def _generate_uncached(
+        self,
+        prompt_ids: torch.Tensor,
+        max_new_tokens: int,
+        temperature: float,
+        top_k: int,
+    ) -> torch.Tensor:
         out = prompt_ids.clone()
         for _ in range(max_new_tokens):
             ctx = out[:, -self.config.max_seq_len :]
             logits = self(ctx)
-            next_logits = logits[:, -1, :].float()
-            if temperature <= 0.0:
-                next_id = torch.argmax(next_logits, dim=-1, keepdim=True)
-            else:
-                scaled = next_logits / float(temperature)
-                if top_k > 0 and top_k < scaled.size(-1):
-                    vals, _ = torch.topk(scaled, top_k, dim=-1)
-                    cutoff = vals[:, -1].unsqueeze(-1)
-                    scaled = scaled.masked_fill(scaled < cutoff, float("-inf"))
-                probs = F.softmax(scaled, dim=-1)
-                next_id = torch.multinomial(probs, num_samples=1)
+            next_id = self._sample_next_token(logits[:, -1, :], temperature, top_k)
             out = torch.cat([out, next_id], dim=1)
-        if was_training:
-            self.train()
         return out
 
     def save_checkpoint(
@@ -314,7 +511,7 @@ class GbeByteSLM(nn.Module):
             for k, v in self.state_dict().items()
         }
         payload = {
-            "version": "0.5.0",
+            "version": "0.6.0",
             "config": asdict(self.config),
             "state_dict": state,
             "dtype": str(dtype).replace("torch.", ""),

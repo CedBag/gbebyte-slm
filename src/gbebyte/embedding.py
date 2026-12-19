@@ -49,6 +49,25 @@ class CausalConvSwiGLUBlock(nn.Module):
         x = x + self.drop(self.ffn(self.norm2(x)))
         return x
 
+    def forward_with_state(
+        self, x: torch.Tensor, conv_state: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Passe avant avec etat glissant O(1) par pas de generation."""
+        normed = self.norm1(x).transpose(1, 2)  # (B, D, L)
+        if self.left_pad > 0:
+            if conv_state is None:
+                padded = F.pad(normed, (self.left_pad, 0))
+            else:
+                padded = torch.cat([conv_state, normed], dim=2)
+            new_state = padded[:, :, -self.left_pad :]
+        else:
+            padded = normed
+            new_state = normed[:, :, :0]
+        h = self.dw_conv(padded).transpose(1, 2)
+        x = x + self.drop(self.pw_proj(h))
+        x = x + self.drop(self.ffn(self.norm2(x)))
+        return x, new_state
+
 
 class FlatByteEmbedding(nn.Module):
     """Embedding plat standard sur 256 octets sans biais structurel Matrice-256."""
@@ -67,6 +86,11 @@ class FlatByteEmbedding(nn.Module):
 
     def apply_local_conv(self, e: torch.Tensor) -> torch.Tensor:
         return e
+
+    def apply_local_conv_with_state(
+        self, e: torch.Tensor, conv_state: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return e, None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(x)
@@ -134,6 +158,17 @@ class FaByteEmbedding(nn.Module):
         h = F.pad(h, (3, 0))
         h = self.causal_conv(h).transpose(1, 2)
         return e + self.conv_proj(h)
+
+    def apply_local_conv_with_state(
+        self, e: torch.Tensor, conv_state: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if not self.use_conv:
+            return e, None
+        normed = self.conv_norm(e).transpose(1, 2)
+        padded = F.pad(normed, (3, 0)) if conv_state is None else torch.cat([conv_state, normed], dim=2)
+        new_state = padded[:, :, -3:]
+        h = self.causal_conv(padded).transpose(1, 2)
+        return e + self.conv_proj(h), new_state
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.apply_local_conv(self.embed_tokens(x))

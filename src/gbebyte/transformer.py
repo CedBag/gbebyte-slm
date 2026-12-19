@@ -63,12 +63,19 @@ class RotaryEmbedding(nn.Module):
         self.cos_cached = emb.cos().unsqueeze(0).unsqueeze(0)  # (1, 1, L, head_dim)
         self.sin_cached = emb.sin().unsqueeze(0).unsqueeze(0)
 
-    def get_cos_sin(self, seq_len: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.cos_cached.numel() == 0 or self.cos_cached.size(2) < seq_len or self.cos_cached.device != device:
-            self._build_cache(max(seq_len, 256), device=device)
+    def get_cos_sin(
+        self,
+        seq_len: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        offset: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        need_len = int(offset) + int(seq_len)
+        if self.cos_cached.numel() == 0 or self.cos_cached.size(2) < need_len or self.cos_cached.device != device:
+            self._build_cache(max(need_len, 256), device=device)
         return (
-            self.cos_cached[:, :, :seq_len, :].to(dtype),
-            self.sin_cached[:, :, :seq_len, :].to(dtype),
+            self.cos_cached[:, :, int(offset) : need_len, :].to(dtype),
+            self.sin_cached[:, :, int(offset) : need_len, :].to(dtype),
         )
 
 
@@ -127,7 +134,12 @@ class CausalSelfAttention(nn.Module):
             self._window_mask_cached = (diff >= 0) & (diff < self.window_size)
         return self._window_mask_cached[:seq_len, :seq_len]
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+        use_cache: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         bsz, seq_len, _ = x.shape
         qkv = self.qkv_proj(x).view(bsz, seq_len, 3, self.n_heads, self.head_dim)
         q, k, v = qkv.unbind(dim=2)
@@ -135,17 +147,56 @@ class CausalSelfAttention(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        cos, sin = self.rope.get_cos_sin(seq_len, device=x.device, dtype=q.dtype)
+        past_len = 0 if kv_cache is None else int(kv_cache[0].size(2))
+        cos, sin = self.rope.get_cos_sin(seq_len, device=x.device, dtype=q.dtype, offset=past_len)
         q, k = apply_rotary_emb(q, k, cos, sin)
 
         attn_drop = self.dropout if self.training else 0.0
+        if kv_cache is None and not use_cache:
+            if self.window_size is None:
+                out = F.scaled_dot_product_attention(q, k, v, dropout_p=attn_drop, is_causal=True)
+            else:
+                mask = self._get_window_mask(seq_len, x.device)
+                out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=attn_drop, is_causal=False)
+            out = out.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model)
+            return self.resid_drop(self.out_proj(out))
+
+        k_full = torch.cat([kv_cache[0], k], dim=2) if kv_cache is not None else k
+        v_full = torch.cat([kv_cache[1], v], dim=2) if kv_cache is not None else v
+        total_len = past_len + seq_len
+
         if self.window_size is None:
-            out = F.scaled_dot_product_attention(q, k, v, dropout_p=attn_drop, is_causal=True)
+            if past_len == 0:
+                out = F.scaled_dot_product_attention(q, k_full, v_full, dropout_p=attn_drop, is_causal=True)
+            elif seq_len == 1:
+                out = F.scaled_dot_product_attention(q, k_full, v_full, dropout_p=attn_drop, is_causal=False)
+            else:
+                q_pos = torch.arange(past_len, total_len, device=x.device).unsqueeze(1)
+                k_pos = torch.arange(total_len, device=x.device).unsqueeze(0)
+                out = F.scaled_dot_product_attention(
+                    q, k_full, v_full, attn_mask=(q_pos >= k_pos), dropout_p=attn_drop, is_causal=False
+                )
         else:
-            mask = self._get_window_mask(seq_len, x.device)
-            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=attn_drop, is_causal=False)
+            if past_len == 0:
+                mask = self._get_window_mask(seq_len, x.device)
+                out = F.scaled_dot_product_attention(
+                    q, k_full, v_full, attn_mask=mask, dropout_p=attn_drop, is_causal=False
+                )
+            elif seq_len == 1:
+                k_win = k_full[:, :, -self.window_size :, :]
+                v_win = v_full[:, :, -self.window_size :, :]
+                out = F.scaled_dot_product_attention(q, k_win, v_win, dropout_p=attn_drop, is_causal=False)
+            else:
+                q_pos = torch.arange(past_len, total_len, device=x.device).unsqueeze(1)
+                k_pos = torch.arange(total_len, device=x.device).unsqueeze(0)
+                diff = q_pos - k_pos
+                mask = (diff >= 0) & (diff < self.window_size)
+                out = F.scaled_dot_product_attention(
+                    q, k_full, v_full, attn_mask=mask, dropout_p=attn_drop, is_causal=False
+                )
+
         out = out.transpose(1, 2).contiguous().view(bsz, seq_len, self.d_model)
-        return self.resid_drop(self.out_proj(out))
+        return self.resid_drop(self.out_proj(out)), (k_full, v_full)
 
 
 class LocalWindowAttention(CausalSelfAttention):
@@ -188,10 +239,20 @@ class TransformerBlock(nn.Module):
         self.norm2 = RMSNorm(d_model)
         self.ffn = SwiGLU(d_model, d_ff, dropout=dropout)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x))
+    def forward(
+        self,
+        x: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+        use_cache: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        if kv_cache is None and not use_cache:
+            x = x + self.attn(self.norm1(x))
+            x = x + self.ffn(self.norm2(x))
+            return x
+        attn_out, new_kv = self.attn(self.norm1(x), kv_cache=kv_cache, use_cache=True)
+        x = x + attn_out
         x = x + self.ffn(self.norm2(x))
-        return x
+        return x, new_kv
 
 
 class LocalWindowTransformerBlock(TransformerBlock):
@@ -239,10 +300,23 @@ class CausalTransformerBackbone(nn.Module):
         )
         self.norm_out = RMSNorm(d_model)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        for block in self.blocks:
-            if self.grad_checkpoint and self.training:
-                x = checkpoint(block, x, use_reentrant=False)
-            else:
-                x = block(x)
-        return self.norm_out(x)
+    def forward(
+        self,
+        x: torch.Tensor,
+        kv_cache: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        use_cache: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor]]]:
+        if kv_cache is None and not use_cache:
+            for block in self.blocks:
+                if self.grad_checkpoint and self.training:
+                    x = checkpoint(block, x, use_reentrant=False)
+                else:
+                    x = block(x)
+            return self.norm_out(x)
+
+        new_caches: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for idx, block in enumerate(self.blocks):
+            layer_cache = None if kv_cache is None else kv_cache[idx]
+            x, new_kv = block(x, kv_cache=layer_cache, use_cache=True)
+            new_caches.append(new_kv)
+        return self.norm_out(x), new_caches

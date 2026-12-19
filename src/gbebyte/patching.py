@@ -184,6 +184,17 @@ class LightweightGatedPooler(nn.Module):
         latent_in = _shift_patches_causal(patches, bos_patch)
         return latent_in, patch_id, mask_bool, intra_pos
 
+    def pool_single_patch(self, h_patch: torch.Tensor) -> torch.Tensor:
+        """Agrege un unique patch ferme (B, p_len, D) identiquement a forward()."""
+        bsz, p_len, d_model = h_patch.shape
+        mean_patch = h_patch.mean(dim=1, keepdim=True)
+        intra_pos = torch.arange(p_len, device=h_patch.device, dtype=torch.long).clamp(0, self.max_intra_pos - 1)
+        scores = self.gate_proj(self.norm(h_patch)).float() + self.intra_pos_bias(intra_pos).float().unsqueeze(0)
+        attn_w = F.softmax(scores, dim=1).to(h_patch.dtype)
+        grouped_h = h_patch.view(bsz, p_len, self.n_groups, self.group_dim)
+        gated_patch = (grouped_h * attn_w.unsqueeze(-1)).sum(dim=1, keepdim=True).reshape(bsz, 1, d_model)
+        return mean_patch + self.mix_scale.to(h_patch.dtype) * (gated_patch - mean_patch)
+
 
 class PositionModulatedDechunk(nn.Module):
     """Dechunking O(L) a autoroute lineaire + modulation FiLM par position intra-patch."""
@@ -213,6 +224,27 @@ class PositionModulatedDechunk(nn.Module):
         shift = self.pos_shift(intra_pos).to(base.dtype)
         if ste_scale is not None:
             shift = shift * ste_scale.to(base.dtype).unsqueeze(-1)
+        return base * scale + shift
+
+    def dechunk_single_step(
+        self,
+        latent_vec: torch.Tensor,
+        intra_pos_idx: int,
+        ste_scale: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Dechunking O(1) pour un pas unique d'inference a la position intra-patch."""
+        pos = min(max(0, int(intra_pos_idx)), self.max_intra_pos - 1)
+        idx = torch.tensor([[pos]], device=latent_vec.device, dtype=torch.long)
+        dechunked = latent_vec
+        scale_t: torch.Tensor | None = None
+        if ste_scale is not None:
+            scale_t = ste_scale.reshape(latent_vec.size(0), 1, 1).to(dtype=latent_vec.dtype)
+            dechunked = dechunked * scale_t
+        base = self.dec_proj(dechunked)
+        scale = 1.0 + self.pos_scale(idx).to(base.dtype)
+        shift = self.pos_shift(idx).to(base.dtype)
+        if scale_t is not None:
+            shift = shift * scale_t.to(base.dtype)
         return base * scale + shift
 
 

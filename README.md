@@ -157,17 +157,22 @@ Exécution complète en **`666,81 s` (`11 min 07 s`)** sur **Tesla T4**, `80,1 M
 # Tests unitaires (isomorphisme UTF-8/Fa, garde-fou tons combinants, causalite gated/50M, checkpoint FP16)
 pytest tests/ -v
 
-# Smoke test local v0.5 (LightweightGatedPooler + PositionModulatedDechunk + export .pt + inference CLI)
-python -m gbebyte.train_benchmark --quick --task african_trilingual --pooling-mode gated --grad-checkpoint --models M0_BPE_FR_Transfer,M0_BPE_Trilingual,M2_Byte_Patch_Flat,M3A_FaByte_Det --save-checkpoint-model M3A_FaByte_Det --checkpoint-path quick_m3a.pt --device cpu --out-dir results_quick_v5
-python -m gbebyte.infer --checkpoint quick_m3a.pt --prompt "Nǔkplɔ́nmɛ ɖò Benɛɛto" --max-new-bytes 80 --device cpu
+# Smoke test local v0.6 (LightweightGatedPooler + KV-cache CPU + reprise --resume-checkpoint)
+python -m gbebyte.train_benchmark --quick --task african_trilingual --pooling-mode gated --grad-checkpoint --models M3A_FaByte_Det --save-checkpoint-model M3A_FaByte_Det --save-every-bytes 12000 --checkpoint-path quick_m3a.pt --device cpu --out-dir results_quick_v6
+python -m gbebyte.train_benchmark --quick --task african_trilingual --pooling-mode gated --grad-checkpoint --models M3A_FaByte_Det --resume-checkpoint quick_m3a.pt --resume-model M3A_FaByte_Det --save-checkpoint-model M3A_FaByte_Det --checkpoint-path quick_m3a_resumed.pt --device cpu --out-dir results_quick_v6_resumed
+python -m gbebyte.infer --checkpoint quick_m3a_resumed.pt --prompt "Nǔkplɔ́nmɛ ɖò Benɛɛto" --max-new-bytes 80 --stats --device cpu
 
 # Passage a l'echelle 50M sur GPU Kaggle Tesla T4 (~49,5M params, gradient checkpointing, checkpoint FP16 ~95 Mo)
 python -m gbebyte.train_benchmark --task african_trilingual --target-fr-mb 32 --target-yo-mb 32 --target-fon-mb 12 --max-bytes-seen 64000000 --d-model 640 --n-layers 8 --n-heads 10 --d-ff 1792 --seq-len 1024 --batch-size 4 --grad-accum 4 --bpe-vocab 16384 --pooling-mode gated --local-window 32 --boundary-dropout 0.15 --grad-checkpoint --lr 3e-4 --models M0_BPE_FR_Transfer,M0_BPE_Trilingual,M2_Byte_Patch_Flat,M3A_FaByte_Det --save-checkpoint-model M3A_FaByte_Det --checkpoint-path gbebyte_50m_m3a_fp16.pt --device cuda --out-dir results_gbebyte_v5_50m --zip-path results_gbebyte_v5_50m.zip
+
+# Reprise prolongee v0.6 a 384 Mo cumules (64 Mo v0.5 + 320 Mo v0.6, deduplication Fongbe, sauvegarde toutes les 64 Mo)
+python -m gbebyte.train_benchmark --task african_trilingual --target-fr-mb 96 --target-yo-mb 64 --target-fon-mb 16 --max-bytes-seen 320000000 --d-model 640 --n-layers 8 --n-heads 10 --d-ff 1792 --seq-len 1024 --batch-size 4 --grad-accum 4 --bpe-vocab 16384 --pooling-mode gated --local-window 32 --boundary-dropout 0.15 --grad-checkpoint --lr 1.5e-4 --seed 1042 --models M3A_FaByte_Det --resume-checkpoint gbebyte_50m_m3a_fp16.pt --resume-model M3A_FaByte_Det --save-checkpoint-model M3A_FaByte_Det --save-every-bytes 64000000 --checkpoint-path gbebyte_50m_m3a_v6_fp16.pt --device cuda --out-dir results_gbebyte_v6_50m --zip-path results_gbebyte_v6_50m.zip
 ```
 
 ### Exécution sur Kaggle
 
-- **Passage à l'échelle 50M (`v0.5.0`) :** importez `kaggle/gbebyte_50m_african_v5.ipynb` (`~49,5M` paramètres, `LightweightGatedPooler` + `PositionModulatedDechunk`, `--grad-checkpoint`, export `gbebyte_50m_m3a_fp16.pt` utilisable localement via `python -m gbebyte.infer`), activez **GPU T4 x1** et **Internet**, puis lancez *Run All*.
+- **Reprise prolongée 50M (`v0.6.0`, 384 Mo cumulés) :** importez `kaggle/gbebyte_50m_resume_v6.ipynb` sur Kaggle, attachez le checkpoint `v0.5` (`gbebyte_50m_m3a_fp16.pt` ou `.zip`) via **Add Input -> Your Work**, activez **GPU T4 x1** et **Internet**, puis lancez *Run All*. Le KV-cache hiérarchique accélère ensuite la génération locale via `python -m gbebyte.infer --stats` (`--no-cache` disponible pour vérification).
+- **Passage à l'échelle 50M (`v0.5.0`) :** `kaggle/gbebyte_50m_african_v5.ipynb` (`~49,5M` paramètres, `LightweightGatedPooler` + `PositionModulatedDechunk`, `--grad-checkpoint`, export `gbebyte_50m_m3a_fp16.pt`).
 - **Campagnes antérieures :** `kaggle/gbebyte_african_trilingual_v4.ipynb` (Phase 2B `14M` `mean`), `v2.ipynb` (Français `14M` optimal `mean`), `v3.ipynb` (`cross_attn`), `v1.ipynb`.
 - **Si vous basculez le dépôt en privé :** ajoutez un token GitHub en lecture seule sous le secret Kaggle **`GITHUB_TOKEN`** (*Add-ons -> Secrets*), le notebook le lira puis nettoiera aussitôt `.git/config`.
 

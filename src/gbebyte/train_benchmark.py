@@ -178,6 +178,29 @@ def _evaluate_noise_bpb(
     return compute_bpb_from_ce(ce_nats, eff_bytes)
 
 
+def _peek_checkpoint_arch(resume_path: Path) -> str:
+    payload = torch.load(resume_path, map_location="cpu", weights_only=False)
+    return str(dict(payload.get("config", {})).get("arch_type", ""))
+
+
+def _load_resume_checkpoint(
+    model: GbeByteSLM, cfg: GbeByteConfig, resume_path: Path
+) -> tuple[int, str]:
+    """Charge les poids d'un checkpoint .pt pour reprendre l'entrainement."""
+    payload = torch.load(resume_path, map_location="cpu", weights_only=False)
+    ckpt_cfg = dict(payload.get("config", {}))
+    for key in ("arch_type", "d_model", "n_layers", "n_heads", "d_ff", "pooling_mode"):
+        if ckpt_cfg.get(key) != getattr(cfg, key):
+            raise ValueError(
+                f"Incompatibilite checkpoint sur '{key}': attendu {getattr(cfg, key)}, recu {ckpt_cfg.get(key)}"
+            )
+    state = {k: (v.float() if v.is_floating_point() else v) for k, v in payload["state_dict"].items()}
+    model.load_state_dict(state, strict=True)
+    ckpt_summary = dict(payload.get("metadata", {}).get("summary", {}))
+    prior_bytes = int(ckpt_summary.get("cumulative_bytes_seen", ckpt_summary.get("bytes_seen", 0)))
+    return prior_bytes, str(resume_path)
+
+
 def _train_single_model(
     model_name: str,
     arch_type: str,
@@ -191,6 +214,8 @@ def _train_single_model(
     device: torch.device,
     tokenizer: Any | None = None,
     bytes_per_token: float = 1.0,
+    val_bytes_per_token: float | None = None,
+    test_bytes_per_token: float | None = None,
     grad_accum: int = 1,
     eval_seq_len: int = 512,
     max_wall_seconds: float | None = None,
@@ -199,8 +224,17 @@ def _train_single_model(
     noise_fn: Callable[[str, float, int], str] = inject_french_typo_noise,
     save_checkpoint_path: Path | None = None,
     checkpoint_meta: dict[str, Any] | None = None,
+    resume_checkpoint_path: Path | None = None,
+    save_every_bytes: int = 0,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
-    model = GbeByteSLM(cfg).to(device)
+    val_bpt = float(val_bytes_per_token if val_bytes_per_token is not None else bytes_per_token)
+    test_bpt = float(test_bytes_per_token if test_bytes_per_token is not None else bytes_per_token)
+    model = GbeByteSLM(cfg)
+    prior_bytes_seen = 0
+    resumed_from = ""
+    if resume_checkpoint_path is not None:
+        prior_bytes_seen, resumed_from = _load_resume_checkpoint(model, cfg, resume_checkpoint_path)
+    model = model.to(device)
     params = model.count_parameters()
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.1)
     use_amp = device.type == "cuda"
@@ -217,6 +251,7 @@ def _train_single_model(
     t_start = time.perf_counter()
     bytes_seen = 0
     eval_every = max(4, max_steps // 6)
+    next_save_bytes = int(save_every_bytes) if (save_every_bytes > 0 and save_checkpoint_path is not None) else None
 
     for step in range(max_steps):
         model.train()
@@ -252,9 +287,25 @@ def _train_single_model(
         elapsed_now = time.perf_counter() - t_start
         time_reached = max_wall_seconds is not None and elapsed_now >= max_wall_seconds
 
+        if next_save_bytes is not None and bytes_seen >= next_save_bytes:
+            assert save_checkpoint_path is not None
+            partial_meta = dict(checkpoint_meta or {})
+            partial_meta["summary"] = {
+                "model": model_name,
+                "arch_type": arch_type,
+                "step": step + 1,
+                "bytes_seen": bytes_seen,
+                "prior_bytes_seen": prior_bytes_seen,
+                "cumulative_bytes_seen": prior_bytes_seen + bytes_seen,
+                "resumed_from": resumed_from,
+            }
+            model.save_checkpoint(save_checkpoint_path, dtype=torch.float16, metadata=partial_meta)
+            while next_save_bytes <= bytes_seen:
+                next_save_bytes += int(save_every_bytes)
+
         if (step + 1) % eval_every == 0 or (step + 1) == max_steps or time_reached:
             if arch_type == "bpe":
-                val_m = _evaluate_bpe_split(model, val_loader, device, bytes_per_token, max_batches=25)
+                val_m = _evaluate_bpe_split(model, val_loader, device, val_bpt, max_batches=25)
             else:
                 val_m = _evaluate_byte_split(model, val_loader, device, max_batches=25)
             curves.append(
@@ -276,7 +327,7 @@ def _train_single_model(
     prompts = gen_prompts if gen_prompts is not None else [("FR", "La recherche scientifique")]
     gen_chunks: list[str] = []
     if arch_type == "bpe":
-        test_m = _evaluate_bpe_split(model, test_loader, device, bytes_per_token, max_batches=80)
+        test_m = _evaluate_bpe_split(model, test_loader, device, test_bpt, max_batches=80)
         for tag, ptxt in prompts:
             pids = tokenizer.encode(ptxt).ids[:12]
             if not pids:
@@ -332,6 +383,9 @@ def _train_single_model(
         "total_params": params["total_params"],
         "non_emb_params": params["non_emb_params"],
         "bytes_seen": bytes_seen,
+        "prior_bytes_seen": prior_bytes_seen,
+        "cumulative_bytes_seen": prior_bytes_seen + bytes_seen,
+        "resumed_from": resumed_from,
         "train_seconds": round(train_s, 2),
         "peak_vram_mb": round(peak_vram, 1),
         "compression_ratio": round(test_m["compression_ratio"], 3),
@@ -543,15 +597,19 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         va_npy = data_dir / f"val_bpe_{tag}.npy"
         te_npy = data_dir / f"test_bpe_{tag}.npy"
         tr_ids, tr_bytes = encode_bin_with_bpe(data_dir / "train.bin", tok, tr_npy)
-        encode_bin_with_bpe(data_dir / "val.bin", tok, va_npy)
-        encode_bin_with_bpe(data_dir / "test.bin", tok, te_npy)
+        va_ids, va_bytes = encode_bin_with_bpe(data_dir / "val.bin", tok, va_npy)
+        te_ids, te_bytes = encode_bin_with_bpe(data_dir / "test.bin", tok, te_npy)
         bpt_train = float(tr_bytes) / float(max(1, len(tr_ids)))
+        bpt_val = float(va_bytes) / float(max(1, len(va_ids)))
+        bpt_test = float(te_bytes) / float(max(1, len(te_ids)))
         bpe_seq = max(24, int(round(seq_len / max(1.2, bpt_train))))
         bpe_seq = _safe_seq_len_for_file(tr_npy, bpe_seq, True)
 
         bundle: dict[str, Any] = {
             "tok": tok,
             "bpt_train": bpt_train,
+            "bpt_val": bpt_val,
+            "bpt_test": bpt_test,
             "bpe_seq": bpe_seq,
             "train_loader": _make_loader(BPEChunkDataset(tr_npy, seq_len=bpe_seq), batch_size, pin, shuffle=True),
             "val_loader": _make_loader(
@@ -560,7 +618,11 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "test_loader": _make_loader(
                 BPEChunkDataset(te_npy, seq_len=_safe_seq_len_for_file(te_npy, bpe_seq, True)), batch_size, pin
             ),
-            "fertility": {"train": round(bpt_train, 4)},
+            "fertility": {
+                "train": round(bpt_train, 4),
+                "val": round(bpt_val, 4),
+                "test": round(bpt_test, 4),
+            },
             "extra_tests": None,
         }
         if is_trilingual:
@@ -621,6 +683,28 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     m3a_seconds = 1.0
     save_ckpt_model = str(args.save_checkpoint_model).strip()
     ckpt_out_path = Path(args.checkpoint_path) if str(args.checkpoint_path).strip() else None
+    resume_ckpt_path = Path(args.resume_checkpoint) if str(args.resume_checkpoint).strip() else None
+    resume_target_model = ""
+    if resume_ckpt_path is not None:
+        if not resume_ckpt_path.exists():
+            raise FileNotFoundError(f"Checkpoint de reprise introuvable : {resume_ckpt_path}")
+        resume_arch = _peek_checkpoint_arch(resume_ckpt_path)
+        req_resume_model = str(args.resume_model).strip()
+        plan_names = [m for m, _, _ in run_plan]
+        if req_resume_model:
+            if req_resume_model not in plan_names:
+                raise ValueError(f"--resume-model='{req_resume_model}' absent de --models ({plan_names})")
+            resume_target_model = req_resume_model
+        elif len(run_plan) == 1:
+            resume_target_model = run_plan[0][0]
+        else:
+            matches = [m for m, a, _ in run_plan if a == resume_arch]
+            if len(matches) == 1:
+                resume_target_model = matches[0]
+            else:
+                raise ValueError(
+                    f"Precisez --resume-model pour lever l'ambiguite sur la reprise (arch={resume_arch}, plan={plan_names})"
+                )
 
     for model_name, arch_type, bundle_key in run_plan:
         _set_seed(args.seed)
@@ -629,6 +713,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             b = bpe_bundles[bundle_key]
             tok = b["tok"]
             bpt = float(b["bpt_train"])
+            bpt_val = float(b["bpt_val"])
+            bpt_test = float(b["bpt_test"])
             e_seq = int(b["bpe_seq"])
             tr_l, va_l, te_l = b["train_loader"], b["val_loader"], b["test_loader"]
             ex_tests = b["extra_tests"]
@@ -640,6 +726,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         else:
             tok = None
             bpt = 1.0
+            bpt_val = 1.0
+            bpt_test = 1.0
             e_seq = seq_len
             tr_l, va_l, te_l = byte_train_loader, byte_val_loader, byte_test_loader
             ex_tests = byte_extra_tests
@@ -663,6 +751,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             iso_params=iso_params,
         )
         should_save_ckpt = ckpt_out_path is not None and (save_ckpt_model == model_name)
+        should_resume_ckpt = resume_ckpt_path is not None and (resume_target_model == model_name)
         summary, curves, gen_sample = _train_single_model(
             model_name=model_name,
             arch_type=arch_type,
@@ -676,6 +765,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             device=device,
             tokenizer=tok,
             bytes_per_token=bpt,
+            val_bytes_per_token=bpt_val,
+            test_bytes_per_token=bpt_test,
             grad_accum=grad_accum,
             eval_seq_len=e_seq,
             extra_test_loaders=ex_tests,
@@ -683,6 +774,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             noise_fn=noise_fn,
             save_checkpoint_path=ckpt_out_path if should_save_ckpt else None,
             checkpoint_meta={"task": task, "source": corpus_stats.get("source"), "seed": args.seed},
+            resume_checkpoint_path=resume_ckpt_path if should_resume_ckpt else None,
+            save_every_bytes=int(args.save_every_bytes),
         )
         if bundle_key == tm_bundle_key:
             tm_ref_seconds = float(summary["train_seconds"])
@@ -728,6 +821,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 device=device,
                 tokenizer=tok,
                 bytes_per_token=bpt,
+                val_bytes_per_token=float(b["bpt_val"]),
+                test_bytes_per_token=float(b["bpt_test"]),
                 grad_accum=grad_accum,
                 eval_seq_len=e_seq,
                 max_wall_seconds=m3a_seconds,
@@ -742,7 +837,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     total_seconds = round(time.perf_counter() - t_all, 2)
     meta = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "version": "0.5.0",
+        "version": "0.6.0",
         "task": task,
         "device": str(device),
         "gpu_name": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
@@ -765,6 +860,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "boundary_dropout": args.boundary_dropout,
         "grad_checkpoint": bool(args.grad_checkpoint),
         "models_selected": [r["model"] for r in results],
+        "resume_checkpoint": str(resume_ckpt_path) if resume_ckpt_path is not None else "",
+        "resume_model": resume_target_model,
+        "save_every_bytes": int(args.save_every_bytes),
         "checkpoint_path": str(ckpt_out_path) if ckpt_out_path is not None and ckpt_out_path.exists() else "",
         "time_match_bpe": time_match_bpe,
         "max_bytes_seen_target": max_bytes_seen,
@@ -786,7 +884,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
     title_tag = "Trilingue Africain FR/YO/FON" if is_trilingual else "Francais sans tokeniseur"
     lines = [
-        f"# Rapport d'ablation GbeByte v0.5 ({title_tag} - pooling={args.pooling_mode}, d={d_model}, L={n_layers})",
+        f"# Rapport d'ablation GbeByte v0.6 ({title_tag} - pooling={args.pooling_mode}, d={d_model}, L={n_layers})",
         "",
         f"- Date : {meta['timestamp']} | Device : {meta['gpu_name']} | Duree : {total_seconds} s",
         f"- Corpus : {corpus_stats.get('source')} (Train: {corpus_stats.get('train_bytes')} octets, Val: {corpus_stats.get('val_bytes')}, Test: {corpus_stats.get('test_bytes')})",
@@ -839,7 +937,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Benchmark ablation GbeByte v0.5 (14M -> 50M, FR & Trilingue)")
+    p = argparse.ArgumentParser(description="Benchmark ablation et reprise GbeByte v0.6 (50M, FR & Trilingue)")
     p.add_argument("--task", type=str, default="french", choices=["french", "african_trilingual"])
     p.add_argument("--quick", action="store_true", help="Mode rapide CPU sur corpus synthetique")
     p.add_argument("--wiki-only", action="store_true", help="Desactive FineWeb-2 et utilise uniquement Wikipedia FR")
@@ -867,6 +965,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--models", type=str, default="all", help="Liste separee par virgules ou 'all'")
     p.add_argument("--save-checkpoint-model", type=str, default="", help="Nom du modele dont exporter le .pt FP16")
     p.add_argument("--checkpoint-path", type=str, default="", help="Chemin du fichier checkpoint .pt a sauvegarder")
+    p.add_argument("--resume-checkpoint", type=str, default="", help="Chemin du checkpoint .pt a charger pour reprise")
+    p.add_argument("--resume-model", type=str, default="", help="Nom exact du modele reprenant le checkpoint")
+    p.add_argument("--save-every-bytes", type=int, default=0, help="Sauvegarde periodique FP16 tous les N octets (si > 0)")
     p.add_argument("--iso-params", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--time-match-bpe", action="store_true", help="Ajoute un run M0_BPE a temps GPU egal a M3A")
     p.add_argument("--lr", type=float, default=4e-4)
