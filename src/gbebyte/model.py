@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from pathlib import Path
+import tempfile
 from typing import Any
+import zipfile
 
 import torch
 import torch.nn as nn
@@ -527,8 +529,14 @@ class GbeByteSLM(nn.Module):
         path: str | Path,
         map_location: str | torch.device = "cpu",
     ) -> tuple["GbeByteSLM", dict[str, Any]]:
-        """Recharge un modele GbeByteSLM depuis un fichier .pt exporte."""
-        payload = torch.load(Path(path), map_location="cpu", weights_only=False)
+        """Recharge un modele GbeByteSLM depuis un .pt/.zip ou un dossier PyTorch dezippe."""
+        p = Path(path)
+        if p.is_dir() or (p.is_file() and p.name == "data.pkl"):
+            with tempfile.TemporaryDirectory() as td:
+                repacked = repack_extracted_checkpoint(p, Path(td) / "repacked.pt")
+                payload = torch.load(repacked, map_location="cpu", weights_only=False)
+        else:
+            payload = torch.load(p, map_location="cpu", weights_only=False)
         cfg = GbeByteConfig(**dict(payload["config"]))
         model = cls(cfg)
         state = {
@@ -539,6 +547,32 @@ class GbeByteSLM(nn.Module):
         model.to(map_location)
         model.eval()
         return model, payload
+
+
+def repack_extracted_checkpoint(dir_or_pkl: str | Path, out_path: str | Path) -> Path:
+    """Re-empaquete un dossier PyTorch dezippe (contenant data.pkl) en archive ZIP_STORED."""
+    p = Path(dir_or_pkl)
+    if p.is_file() and p.name == "data.pkl":
+        pkl_dir = p.parent
+    elif p.is_dir():
+        if (p / "data.pkl").is_file():
+            pkl_dir = p
+        else:
+            matches = sorted(p.rglob("data.pkl"))
+            if not matches:
+                raise FileNotFoundError(f"Aucun fichier data.pkl trouve dans : {p}")
+            pkl_dir = matches[0].parent
+    else:
+        raise FileNotFoundError(f"Dossier checkpoint ou data.pkl introuvable : {p}")
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_STORED) as zf:
+        for item in sorted(pkl_dir.rglob("*")):
+            if item.is_file():
+                arcname = f"{pkl_dir.name}/{item.relative_to(pkl_dir).as_posix()}"
+                zf.write(item, arcname=arcname)
+    return out
 
 
 def build_ablation_config(

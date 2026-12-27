@@ -17,7 +17,7 @@ from gbebyte.data import (
 )
 from gbebyte.embedding import CausalConvSwiGLUBlock
 from gbebyte.infer import generate_from_checkpoint
-from gbebyte.model import GbeByteConfig, GbeByteSLM
+from gbebyte.model import GbeByteConfig, GbeByteSLM, repack_extracted_checkpoint
 from gbebyte.patching import LightweightGatedPooler, PositionModulatedDechunk
 from gbebyte.train_benchmark import run_benchmark
 from gbebyte.transformer import CausalSelfAttention
@@ -254,3 +254,102 @@ def test_bpt_val_fix_and_resume_checkpoint_end_to_end(tmp_path):
     assert stats["new_bytes"] == 20.0
     assert stats["bytes_per_s"] > 0.0
     assert json.loads((out1 / "metadata.json").read_text(encoding="utf-8"))["version"] == "0.6.0"
+
+
+def test_unpacked_checkpoint_repack_and_lazy_bpe(tmp_path, monkeypatch):
+    """Verifie le rechargement d'un dossier PyTorch dezippe (avec/sans dotfiles) et le BPE paresseux."""
+    import shutil
+    import zipfile
+    import gbebyte.train_benchmark as tb
+
+    torch.manual_seed(77)
+    cfg = GbeByteConfig(
+        arch_type="fabyte_det",
+        vocab_size=256,
+        d_model=64,
+        n_layers=2,
+        n_heads=4,
+        d_ff=128,
+        local_d_ff=64,
+        max_seq_len=2048,
+        pooling_mode="gated",
+    )
+    m_orig = GbeByteSLM(cfg)
+    ckpt_pt = tmp_path / "model_fp16.pt"
+    m_orig.save_checkpoint(ckpt_pt, dtype=torch.float16, metadata={"summary": {"bytes_seen": 12345}})
+
+    extracted = tmp_path / "kaggle_auto_unzipped"
+    with zipfile.ZipFile(ckpt_pt, "r") as zf:
+        zf.extractall(extracted)
+
+    # 1. Chargement direct depuis le dossier contenant data.pkl
+    m_dir, p_dir = GbeByteSLM.from_checkpoint(extracted, map_location="cpu")
+    assert p_dir["metadata"]["summary"]["bytes_seen"] == 12345
+    for (_, v1), (_, v2) in zip(m_orig.state_dict().items(), m_dir.state_dict().items()):
+        assert torch.allclose(v1.float(), v2.float(), atol=1e-2)
+
+    # 2. Suppression des dotfiles (simulation comportement Kaggle) puis repack explicite
+    for item in list(extracted.rglob("*")):
+        if item.name.startswith("."):
+            if item.is_dir():
+                shutil.rmtree(item)
+            elif item.exists():
+                item.unlink()
+    repacked_pt = repack_extracted_checkpoint(extracted, tmp_path / "repacked.pt")
+    m_rep, _ = GbeByteSLM.from_checkpoint(repacked_pt, map_location="cpu")
+    for (_, v1), (_, v2) in zip(m_dir.state_dict().items(), m_rep.state_dict().items()):
+        assert torch.equal(v1, v2)
+
+    # 3. Verifie que run_benchmark ne prepare aucun BPE inutile quand seul M3A est selectionne
+    def _fake_prep(out_dir, target_fr_mb=0.1, target_yo_mb=0.1, target_fon_mb=0.1, seed=42):
+        return tb.prepare_synthetic_trilingual_corpus(out_dir, target_mb=0.24, seed=seed)
+
+    def _forbid_bpe(*args, **kwargs):
+        raise AssertionError("train_bpe_tokenizer ne doit pas etre appele pour M3A seul")
+
+    monkeypatch.setattr(tb, "prepare_african_trilingual_corpus", _fake_prep)
+    monkeypatch.setattr(tb, "train_bpe_tokenizer", _forbid_bpe)
+
+    out_lazy = tmp_path / "lazy_run"
+    args_lazy = argparse.Namespace(
+        task="african_trilingual",
+        quick=False,
+        wiki_only=False,
+        device="cpu",
+        out_dir=str(out_lazy),
+        zip_path="",
+        target_mb=0.2,
+        target_fr_mb=0.1,
+        target_yo_mb=0.1,
+        target_fon_mb=0.1,
+        max_bytes_seen=12_288,
+        d_model=64,
+        n_layers=2,
+        n_heads=4,
+        d_ff=128,
+        seq_len=64,
+        batch_size=4,
+        grad_accum=2,
+        bpe_vocab=256,
+        pooling_mode="gated",
+        unpool_k=4,
+        local_window=16,
+        boundary_dropout=0.15,
+        grad_checkpoint=True,
+        models="M3A_FaByte_Det",
+        save_checkpoint_model="",
+        checkpoint_path="",
+        resume_checkpoint=str(extracted),
+        resume_model="M3A_FaByte_Det",
+        save_every_bytes=0,
+        iso_params=True,
+        time_match_bpe=False,
+        lr=4e-4,
+        seed=42,
+    )
+    res_lazy = run_benchmark(args_lazy)
+    assert len(res_lazy["results"]) == 1
+    assert res_lazy["results"][0]["prior_bytes_seen"] == 12345
+    assert res_lazy["metadata"]["bpe_fertility"] == {}
+    assert res_lazy["metadata"]["version"] == "0.6.0"
+

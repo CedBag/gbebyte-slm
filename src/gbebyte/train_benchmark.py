@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import math
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -32,7 +33,7 @@ from gbebyte.metrics import (
     inject_french_typo_noise,
     inject_multilingual_typo_noise,
 )
-from gbebyte.model import GbeByteConfig, GbeByteSLM, build_ablation_config
+from gbebyte.model import GbeByteConfig, GbeByteSLM, build_ablation_config, repack_extracted_checkpoint
 from gbebyte.utf8_fa import bytes_to_text, text_to_bytes
 
 
@@ -178,16 +179,24 @@ def _evaluate_noise_bpb(
     return compute_bpb_from_ce(ce_nats, eff_bytes)
 
 
+def _load_checkpoint_payload(resume_path: Path) -> dict[str, Any]:
+    if resume_path.is_dir() or (resume_path.is_file() and resume_path.name == "data.pkl"):
+        with tempfile.TemporaryDirectory() as td:
+            repacked = repack_extracted_checkpoint(resume_path, Path(td) / "repacked.pt")
+            return torch.load(repacked, map_location="cpu", weights_only=False)
+    return torch.load(resume_path, map_location="cpu", weights_only=False)
+
+
 def _peek_checkpoint_arch(resume_path: Path) -> str:
-    payload = torch.load(resume_path, map_location="cpu", weights_only=False)
+    payload = _load_checkpoint_payload(resume_path)
     return str(dict(payload.get("config", {})).get("arch_type", ""))
 
 
 def _load_resume_checkpoint(
     model: GbeByteSLM, cfg: GbeByteConfig, resume_path: Path
 ) -> tuple[int, str]:
-    """Charge les poids d'un checkpoint .pt pour reprendre l'entrainement."""
-    payload = torch.load(resume_path, map_location="cpu", weights_only=False)
+    """Charge les poids d'un checkpoint .pt/.zip ou dossier dezippe pour reprendre l'entrainement."""
+    payload = _load_checkpoint_payload(resume_path)
     ckpt_cfg = dict(payload.get("config", {}))
     for key in ("arch_type", "d_model", "n_layers", "n_heads", "d_ff", "pooling_mode"):
         if ckpt_cfg.get(key) != getattr(cfg, key):
@@ -638,13 +647,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             bundle["extra_tests"] = extra_bpe
         return bundle
 
-    bpe_bundles: dict[str, Any] = {}
-    bpe_fertility_meta: dict[str, Any] = {}
     if is_trilingual:
-        bpe_bundles["fr_transfer"] = _prepare_bpe_bundle("fr_transfer", data_dir / "train_fr.bin")
-        bpe_bundles["trilingual"] = _prepare_bpe_bundle("trilingual", data_dir / "train.bin")
-        bpe_fertility_meta = {k: v["fertility"] for k, v in bpe_bundles.items()}
-        bytes_per_token = float(bpe_bundles["trilingual"]["bpt_train"])
         run_plan = [
             ("M0_BPE_FR_Transfer", "bpe", "fr_transfer"),
             ("M0_BPE_Trilingual", "bpe", "trilingual"),
@@ -654,9 +657,6 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             ("M3B_FaByte_Learned", "fabyte_learned", None),
         ]
     else:
-        bpe_bundles["default"] = _prepare_bpe_bundle("default", data_dir / "train.bin")
-        bpe_fertility_meta = {"default": bpe_bundles["default"]["fertility"]}
-        bytes_per_token = float(bpe_bundles["default"]["bpt_train"])
         run_plan = [(m_name, a_type, "default" if a_type == "bpe" else None) for m_name, a_type in MODEL_SPECS]
 
     selected_raw = [m.strip() for m in str(args.models).split(",") if m.strip()]
@@ -667,17 +667,37 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         if not run_plan:
             raise ValueError(f"Aucun modele valide trouve dans --models='{args.models}'")
 
+    tm_bundle_key = "trilingual" if is_trilingual else "default"
+    tm_model_name = "M0_BPE_Tri_TimeMatched" if is_trilingual else "M0_BPE_TimeMatched"
+    needed_bpe_keys = {bk for _, a_type, bk in run_plan if a_type == "bpe" and bk is not None}
+    if time_match_bpe and any(m == "M3A_FaByte_Det" for m, _, _ in run_plan):
+        needed_bpe_keys.add(tm_bundle_key)
+
+    bpe_bundles: dict[str, Any] = {}
+    if is_trilingual:
+        if "fr_transfer" in needed_bpe_keys:
+            bpe_bundles["fr_transfer"] = _prepare_bpe_bundle("fr_transfer", data_dir / "train_fr.bin")
+        if "trilingual" in needed_bpe_keys:
+            bpe_bundles["trilingual"] = _prepare_bpe_bundle("trilingual", data_dir / "train.bin")
+    elif "default" in needed_bpe_keys:
+        bpe_bundles["default"] = _prepare_bpe_bundle("default", data_dir / "train.bin")
+
+    bpe_fertility_meta: dict[str, Any] = {k: v["fertility"] for k, v in bpe_bundles.items()}
+    bytes_per_token = float(bpe_bundles[tm_bundle_key]["bpt_train"]) if tm_bundle_key in bpe_bundles else 1.0
+
     results: list[dict[str, Any]] = []
     all_curves: list[dict[str, Any]] = []
     generations: dict[str, str] = {}
 
     t_all = time.perf_counter()
-    tm_bundle_key = "trilingual" if is_trilingual else "default"
-    tm_model_name = "M0_BPE_Tri_TimeMatched" if is_trilingual else "M0_BPE_TimeMatched"
-    tm_b = bpe_bundles[tm_bundle_key]
-    tm_ref_steps = max(
-        8,
-        int(round(max_bytes_seen / max(1.0, grad_accum * batch_size * int(tm_b["bpe_seq"]) * float(tm_b["bpt_train"])))),
+    tm_b = bpe_bundles.get(tm_bundle_key)
+    tm_ref_steps = (
+        max(
+            8,
+            int(round(max_bytes_seen / max(1.0, grad_accum * batch_size * int(tm_b["bpe_seq"]) * float(tm_b["bpt_train"])))),
+        )
+        if tm_b is not None
+        else 0
     )
     tm_ref_seconds = 1.0
     m3a_seconds = 1.0
