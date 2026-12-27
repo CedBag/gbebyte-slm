@@ -1,0 +1,2 @@
+model,arch_type,total_params,non_emb_params,bytes_seen,prior_bytes_seen,cumulative_bytes_seen,resumed_from,train_seconds,peak_vram_mb,compression_ratio,val_bpb,test_bpb,test_fr_bpb,test_yo_bpb,test_fon_bpb,ascii_bpb,accented_byte_bpb,continuation_bpb,noise_5pct_bpb,noise_10pct_bpb,throughput_bytes_per_s
+M3A_FaByte_Det,fabyte_det,49482560,48898240,319993856,63995904,383989760,/kaggle/input/datasets/cedbag/gbebyte-50m-m3a-fp16/gbebyte_50m_m3a_fp16.pt,7687.93,1459.4,4.43,1.5816,1.6117,1.4641,1.4462,1.9247,1.7809,0.9683,0.383,2.7443,3.6676,60103.5

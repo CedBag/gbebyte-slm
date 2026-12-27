@@ -1,0 +1,80 @@
+{
+  "timestamp": "2026-12-27 15:16:22",
+  "version": "0.6.0",
+  "task": "african_trilingual",
+  "device": "cuda",
+  "gpu_name": "Tesla T4",
+  "quick_mode": false,
+  "corpus": {
+    "source": "african_trilingual_official (FR: wiki+fw2 | YO: masakhanews+fw2+wiki | FON: fw2+wiki)",
+    "dedup_version": "v0.6",
+    "seed": 1042,
+    "train_weights": {
+      "fr": 0.42,
+      "yo": 0.38,
+      "fon": 0.2
+    },
+    "train_bytes": 166095067,
+    "val_bytes": 8149044,
+    "test_bytes": 7914595,
+    "docs_total": 30160,
+    "per_language": {
+      "fr": {
+        "docs_kept": 7965,
+        "docs_rejected": 0,
+        "docs_dedup_rejected": 0,
+        "docs_domain_capped": 0,
+        "paragraphs_deduped": 0,
+        "train_bytes": 91403130,
+        "val_bytes": 4661007,
+        "test_bytes": 4612475
+      },
+      "yo": {
+        "docs_kept": 20677,
+        "docs_rejected": 2383,
+        "docs_dedup_rejected": 969,
+        "docs_domain_capped": 0,
+        "paragraphs_deduped": 10459,
+        "train_bytes": 60654145,
+        "val_bytes": 3306329,
+        "test_bytes": 3148920
+      },
+      "fon": {
+        "docs_kept": 1518,
+        "docs_rejected": 6,
+        "docs_dedup_rejected": 431,
+        "docs_domain_capped": 378,
+        "paragraphs_deduped": 384,
+        "train_bytes": 3790111,
+        "val_bytes": 180439,
+        "test_bytes": 149665
+      }
+    }
+  },
+  "bytes_per_bpe_token": 1.0,
+  "bpe_fertility": {},
+  "d_model": 640,
+  "n_layers": 8,
+  "n_heads": 10,
+  "d_ff": 1792,
+  "bpe_vocab": 16384,
+  "seq_len": 1024,
+  "batch_size": 4,
+  "grad_accum": 4,
+  "iso_params": true,
+  "pooling_mode": "gated",
+  "unpool_k": 4,
+  "local_window_size": 32,
+  "boundary_dropout": 0.15,
+  "grad_checkpoint": true,
+  "models_selected": [
+    "M3A_FaByte_Det"
+  ],
+  "resume_checkpoint": "/kaggle/input/datasets/cedbag/gbebyte-50m-m3a-fp16/gbebyte_50m_m3a_fp16.pt",
+  "resume_model": "M3A_FaByte_Det",
+  "save_every_bytes": 64000000,
+  "checkpoint_path": "/kaggle/working/gbebyte_50m_m3a_v6_fp16.pt",
+  "time_match_bpe": false,
+  "max_bytes_seen_target": 320000000,
+  "total_seconds": 7714.58
+}

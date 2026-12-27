@@ -2,7 +2,7 @@
 
 **Petit Modèle de Langage (SLM) Sans Tokeniseur fondé sur l'isomorphisme exact `1 Octet UTF-8 <-> 1 Du de Matrice-256`**
 
-> **Statut :** Prototype de recherche Phase 2A/2B+ avec résultats vérifiés sur GPU Kaggle Tesla T4 (`v0.1` à `v0.5`, jusqu'à **~50M paramètres** en Français + Yoruba + Fongbè, checkpoint FP16 `94,4 Mio` inférable sur CPU).
+> **Statut :** Prototype de recherche Phase 2A/2B+/2C avec résultats vérifiés sur GPU Kaggle Tesla T4 (`v0.1` à `v0.6`, jusqu'à **~50M paramètres** repris à **`384 Mo` cumulés** en Français + Yoruba + Fongbè, `FR 1,4641` / `YO 1,4462` BPB, checkpoint FP16 `94,4 Mio` inférable sur CPU à `50-80 octets/s` avec KV-cache hiérarchique).
 > Compagnon de [Matrice-256 / bokono](https://github.com/CedBag/matrice-256), construit au-dessus du package PyPI `bokono>=4.3.0` (`pip install bokono`).
 > *Origine du nom :* **Gbè** (premier Kpoli canonique `0000` et mot fongbè désignant la vie / la parole / le langage) + **Byte** (l'octet universel de 8 bits = 1 Du sur `16 x 16 = 256` états).
 
@@ -28,6 +28,26 @@ Cinq architectures sont évaluées à budget d'octets UTF-8 bruts comparables su
 3. `M2_Byte_Patch_Flat` : Architecture hiérarchique ~4x avec embedding octet standard et patching naïf sur espace.
 4. `M3A_FaByte_Det` (Version A) : `FaByteEmbedding` plein rang + `Conv1D` causale `k=4` + patching déterministe protégé par Kpoli gauche (`i not in {8..11}`).
 5. `M3B_FaByte_Learned` (Version B) : Même socle Fâ + routeur dynamique appris style H-Net avec perte de ratio et garde-fou Kpoli gauche.
+
+---
+
+## Résultats vérifiés Phase 2C (`v0.6` : Reprise prolongée 50M à 384 Mo cumulés + Déduplication + KV-cache)
+
+Reprise directe du checkpoint `v0.5` (`63 995 904` octets déjà vus) pour lire **`319 993 856` octets supplémentaires (`383 989 760` cumulés)** sur **Tesla T4** en **`7 714,58 s` (`2 h 08 min 35 s`, dont `26,65 s` d'overhead grâce au BPE paresseux)**. Corpus officiel dédupliqué (`30 160` documents conservés : `FR 91,40 Mo`, `YO 60,65 Mo` après `10 459` paragraphes dédupliqués, `FON 3,79 Mo` uniques après `431` rejets dedup et `378` docs JW plafonnés). Voir le [rapport brut v0.6](docs/benchmarks_v06_50m_kaggle.md), les [métadonnées JSON v0.6](docs/benchmarks_v06_50m_metadata.json), les [résultats CSV v0.6](docs/ablation_results_v06_50m.csv) et les [courbes d'entraînement v0.6](docs/training_curves_v06_50m.csv).
+
+| Version (`M3A_FaByte_Det 50M`) | Octets cumulés | `Val BPB` | `Macro BPB` | `FR BPB` | `YO BPB` | `FON BPB` | `ASCII BPB` | `Accent BPB` (`>=128`) | `Cont. BPB` (`10xx`) | Bruit 5 % BPB | Débit GPU (`octets/s`) | VRAM (Mo) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `v0.5` (référence `64 Mo`) | `63 995 904` | `1,5129` | **`1,5573`** | `1,6854` | `1,6661` | **`1,3205`** | `1,8088` | **`0,8533`** | `0,4012` | **`2,4498`** | `51 668,7` | `1 468,1` |
+| **`v0.6`** (reprise `384 Mo`) | **`383 989 760`** | `1,5816` (`1,4839` min.) | `1,6117` | **`1,4641`** | **`1,4462`** | `1,9247` | **`1,7809`** | `0,9683` | **`0,3830`** | `2,7443` | **`60 103,5`** | **`1 459,4`** |
+
+![Ablation Trilingue 50M v0.6 BPB par langue](https://raw.githubusercontent.com/CedBag/gbebyte-slm/main/docs/figures/fig1_v06_50m_resume_bpb.png)
+
+![Débit et fidélité UTF-8 50M v0.6](https://raw.githubusercontent.com/CedBag/gbebyte-slm/main/docs/figures/fig2_v06_50m_resume_efficiency.png)
+
+**Principaux enseignements de Phase 2C (`v0.6`) :**
+- **Gains massifs en Français et en Yoruba :** `FR BPB` chute de **`-0,2213` (`1,6854 -> 1,4641`)** et `YO BPB` de **`-0,2199` (`1,6661 -> 1,4462`)** ; `ASCII` descend à `1,7809` et les continuations UTF-8 `10xx` atteignent un record absolu à **`0,3830`**, avec **`+16,3 %`** de débit d'évaluation GPU (`60 103,5` octets/s).
+- **Courbe en U transparente et surapprentissage Fongbè quantifié :** après déduplication chirurgicale, le Fongbè (`3,79 Mo` uniques) a été relu **`16,89` fois** (`64,0 Mo` vus en `v0.6` au poids fixe `20 %`). `val_bpb` atteint son optimum à **`1,4839`** au step `9 765` (`160 Mo` `v0.6` / `224 Mo` cumulés), puis remonte à `1,5816` (`train_bpb` chutant à `0,8417`). La prochaine étape (`v0.7`) devra donc combiner sauvegarde `best_val.pt`, échantillonnage par température / plafonnement d'époques Fongbè et enrichissement du corpus Fongbè ouvert.
+- **Inférence locale CPU accélérée :** le KV-cache hiérarchique exact porte le `50M` FP16 (`94,42 Mio`) à **`50-80 octets/s`** sur CPU (`4,9x` à `5,9x` plus rapide que sans cache, `EXACT_80=True`, `0` erreur UTF-8 interne en FR/YO/FON).
 
 ---
 
