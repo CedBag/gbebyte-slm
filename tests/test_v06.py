@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 import torch
 
+import gbebyte
 from gbebyte.data import (
     _deduplicate_paragraphs,
     _doc_word_shingles,
@@ -202,13 +203,18 @@ def test_bpt_val_fix_and_resume_checkpoint_end_to_end(tmp_path):
         resume_checkpoint="",
         resume_model="",
         save_every_bytes=8_000,
+        sampling_alpha=0.5,
+        max_epochs_per_lang=3.5,
+        best_checkpoint_path="",
+        eval_best_checkpoint=False,
+        eval_points=6,
         iso_params=True,
         time_match_bpe=False,
         lr=4e-4,
         seed=42,
     )
     res1 = run_benchmark(args1)
-    assert res1["metadata"]["version"] == "0.6.0"
+    assert res1["metadata"]["version"] == gbebyte.__version__
     assert "val" in res1["metadata"]["bpe_fertility"]["fr_transfer"]
     assert "test" in res1["metadata"]["bpe_fertility"]["fr_transfer"]
     assert ckpt1.exists()
@@ -227,7 +233,7 @@ def test_bpt_val_fix_and_resume_checkpoint_end_to_end(tmp_path):
     args2.checkpoint_path = str(ckpt2)
     args2.seed = 99
     res2 = run_benchmark(args2)
-    assert res2["metadata"]["version"] == "0.6.0"
+    assert res2["metadata"]["version"] == gbebyte.__version__
     assert res2["metadata"]["resume_checkpoint"] == str(ckpt1)
     m3_r2 = res2["results"][0]
     assert m3_r2["prior_bytes_seen"] == m3_r1["bytes_seen"]
@@ -253,7 +259,7 @@ def test_bpt_val_fix_and_resume_checkpoint_end_to_end(tmp_path):
     assert txt_c == txt_u
     assert stats["new_bytes"] == 20.0
     assert stats["bytes_per_s"] > 0.0
-    assert json.loads((out1 / "metadata.json").read_text(encoding="utf-8"))["version"] == "0.6.0"
+    assert json.loads((out1 / "metadata.json").read_text(encoding="utf-8"))["version"] == gbebyte.__version__
 
 
 def test_unpacked_checkpoint_repack_and_lazy_bpe(tmp_path, monkeypatch):
@@ -301,7 +307,7 @@ def test_unpacked_checkpoint_repack_and_lazy_bpe(tmp_path, monkeypatch):
         assert torch.equal(v1, v2)
 
     # 3. Verifie que run_benchmark ne prepare aucun BPE inutile quand seul M3A est selectionne
-    def _fake_prep(out_dir, target_fr_mb=0.1, target_yo_mb=0.1, target_fon_mb=0.1, seed=42):
+    def _fake_prep(out_dir, target_fr_mb=0.1, target_yo_mb=0.1, target_fon_mb=0.1, seed=42, **kwargs):
         return tb.prepare_synthetic_trilingual_corpus(out_dir, target_mb=0.24, seed=seed)
 
     def _forbid_bpe(*args, **kwargs):
@@ -342,6 +348,11 @@ def test_unpacked_checkpoint_repack_and_lazy_bpe(tmp_path, monkeypatch):
         resume_checkpoint=str(extracted),
         resume_model="M3A_FaByte_Det",
         save_every_bytes=0,
+        sampling_alpha=0.5,
+        max_epochs_per_lang=3.5,
+        best_checkpoint_path="",
+        eval_best_checkpoint=False,
+        eval_points=6,
         iso_params=True,
         time_match_bpe=False,
         lr=4e-4,
@@ -351,5 +362,5 @@ def test_unpacked_checkpoint_repack_and_lazy_bpe(tmp_path, monkeypatch):
     assert len(res_lazy["results"]) == 1
     assert res_lazy["results"][0]["prior_bytes_seen"] == 12345
     assert res_lazy["metadata"]["bpe_fertility"] == {}
-    assert res_lazy["metadata"]["version"] == "0.6.0"
+    assert res_lazy["metadata"]["version"] == gbebyte.__version__
 

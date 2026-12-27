@@ -94,24 +94,80 @@ def prepare_synthetic_french_corpus(
     return stats
 
 
+def _extract_text_from_row(row: dict[str, Any], field_mode: str = "text") -> str:
+    """Extrait le texte cible d'une ligne Hugging Face selon le schema du dataset."""
+    if field_mode == "headline_text":
+        raw_txt = row.get("text", "")
+        if not isinstance(raw_txt, str):
+            return ""
+        headline = row.get("headline", "")
+        if isinstance(headline, str) and headline.strip():
+            return f"{headline.strip()}\n{raw_txt.strip()}"
+        return raw_txt
+    if field_mode == "fon_sentence":
+        val = row.get("Fon_Sentence", "")
+        return val if isinstance(val, str) else ""
+    if field_mode == "messages_assistant":
+        msgs = row.get("messages", [])
+        if not isinstance(msgs, list):
+            return ""
+        parts = [
+            str(m.get("content", "")).strip()
+            for m in msgs
+            if isinstance(m, dict) and m.get("role") == "assistant" and isinstance(m.get("content"), str)
+        ]
+        return "\n".join(p for p in parts if p)
+    raw_txt = row.get("text", "")
+    return raw_txt if isinstance(raw_txt, str) else ""
+
+
 def _stream_hf_texts(
     dataset_name: str,
-    config_name: str,
+    config_name: str | None,
     min_len: int = 80,
     combine_headline: bool = False,
+    field_mode: str = "text",
+    group_target_chars: int = 0,
 ) -> Iterator[str]:
     from datasets import load_dataset  # type: ignore[import-not-found]
 
-    ds = load_dataset(dataset_name, config_name, split="train", streaming=True)
+    eff_mode = "headline_text" if (combine_headline and field_mode == "text") else field_mode
+    if config_name and config_name != "default":
+        ds = load_dataset(dataset_name, config_name, split="train", streaming=True)
+    else:
+        ds = load_dataset(dataset_name, split="train", streaming=True)
+
+    if group_target_chars <= 0:
+        for row in ds:
+            full_txt = _extract_text_from_row(row, field_mode=eff_mode)
+            if not full_txt:
+                continue
+            txt = _normalize_doc(full_txt)
+            if len(txt) >= min_len:
+                yield txt + "\n\n"
+        return
+
+    buf: list[str] = []
+    buf_len = 0
     for row in ds:
-        raw_txt = row.get("text", "")
-        if not isinstance(raw_txt, str):
+        full_txt = _extract_text_from_row(row, field_mode=eff_mode)
+        if not full_txt:
             continue
-        headline = row.get("headline", "") if combine_headline else ""
-        full_txt = f"{headline.strip()}\n{raw_txt.strip()}" if isinstance(headline, str) and headline.strip() else raw_txt
         txt = _normalize_doc(full_txt)
-        if len(txt) >= min_len:
-            yield txt + "\n\n"
+        if len(txt) < 12:
+            continue
+        buf.append(txt)
+        buf_len += len(txt) + 1
+        if buf_len >= group_target_chars:
+            joined = "\n".join(buf)
+            buf = []
+            buf_len = 0
+            if len(joined) >= min_len:
+                yield joined + "\n\n"
+    if buf:
+        joined = "\n".join(buf)
+        if len(joined) >= min_len:
+            yield joined + "\n\n"
 
 
 def _normalize_doc(txt: str) -> str:
@@ -385,14 +441,74 @@ def prepare_synthetic_trilingual_corpus(
     return stats
 
 
+def compute_balanced_train_weights(
+    unique_train_bytes: dict[str, int],
+    max_bytes_seen: int,
+    sampling_alpha: float = 0.5,
+    max_epochs_per_lang: float = 3.5,
+    min_weight: float = 0.03,
+) -> dict[str, float]:
+    """Calcule des poids d'entrainement par temperature avec plafonnement d'epoques."""
+    langs = [k for k, v in unique_train_bytes.items() if int(v) > 0]
+    if not langs:
+        return {}
+    alpha = max(0.0, float(sampling_alpha))
+    raw = {k: float(unique_train_bytes[k]) ** alpha for k in langs}
+    raw_sum = sum(raw.values())
+    if raw_sum <= 0.0:
+        return {k: 1.0 / float(len(langs)) for k in langs}
+    if max_bytes_seen <= 0 or max_epochs_per_lang <= 0:
+        return {k: v / raw_sum for k, v in raw.items()}
+
+    caps = {
+        k: max(
+            float(min_weight),
+            (float(max_epochs_per_lang) * float(unique_train_bytes[k])) / float(max_bytes_seen),
+        )
+        for k in langs
+    }
+    cap_sum = sum(caps.values())
+    if cap_sum <= 1.0 + 1e-12:
+        return {k: v / cap_sum for k, v in caps.items()}
+
+    fixed: set[str] = set()
+    out = {k: 0.0 for k in langs}
+    while True:
+        changed = False
+        rem_budget = 1.0 - sum(out[k] for k in fixed)
+        free = [k for k in langs if k not in fixed]
+        if not free:
+            break
+        free_raw_sum = sum(raw[k] for k in free)
+        if free_raw_sum <= 0.0:
+            for k in free:
+                out[k] = rem_budget / float(len(free))
+            break
+        for k in free:
+            cand = rem_budget * (raw[k] / free_raw_sum)
+            if cand > caps[k] + 1e-12:
+                out[k] = caps[k]
+                fixed.add(k)
+                changed = True
+        if not changed:
+            for k in free:
+                out[k] = rem_budget * (raw[k] / free_raw_sum)
+            break
+    total = sum(out.values())
+    return {k: round(v / total, 6) for k, v in out.items()}
+
+
 def prepare_african_trilingual_corpus(
     out_dir: str | Path,
     target_fr_mb: float = 24.0,
     target_yo_mb: float = 24.0,
     target_fon_mb: float = 12.0,
     seed: int = 42,
+    max_bytes_seen: int = 256_000_000,
+    sampling_alpha: float = 0.5,
+    max_epochs_per_lang: float = 3.5,
 ) -> dict[str, Any]:
-    """Construit un corpus officiel FR + Yoruba + Fongbe filtre par qualite sans fuite."""
+    """Construit un corpus officiel FR + Yoruba + Fongbe filtre, deduplique et equilibre."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     stats_path = out / "corpus_stats.json"
@@ -408,13 +524,13 @@ def prepare_african_trilingual_corpus(
     def _collect_filtered_lang(
         lang: str,
         target_bytes: int,
-        sources: list[tuple[str, str, bool]],
+        sources: list[tuple[str, str, str, int]],
         filter_fn: Any | None,
         enable_dedup: bool = False,
         shingle_overlap_threshold: float = 0.55,
         max_jw_docs: int | None = None,
         min_cleaned_len: int = 100,
-    ) -> tuple[dict[str, bytes], dict[str, int]]:
+    ) -> tuple[dict[str, bytes], dict[str, Any]]:
         splits = {"train": bytearray(), "val": bytearray(), "test": bytearray()}
         seen: set[bytes] = set()
         seen_paragraphs: set[bytes] = set()
@@ -424,24 +540,33 @@ def prepare_african_trilingual_corpus(
         docs_dedup_rejected = 0
         docs_domain_capped = 0
         paragraphs_deduped = 0
+        source_docs_kept: dict[str, int] = {}
         jw_kept = 0
         total_collected = 0
 
         iters: list[tuple[str, Iterator[str] | None]] = []
-        for ds_name, cfg_name, has_hl in sources:
+        for ds_name, cfg_name, field_mode, group_chars in sources:
+            src_tag = f"{ds_name}:{cfg_name}"
             try:
-                it = _stream_hf_texts(ds_name, cfg_name, min_len=80, combine_headline=has_hl)
+                it = _stream_hf_texts(
+                    ds_name,
+                    cfg_name,
+                    min_len=80,
+                    field_mode=field_mode,
+                    group_target_chars=group_chars,
+                )
                 first = next(it)
 
                 def _prepend(f: str, r: Iterator[str]) -> Iterator[str]:
                     yield f
                     yield from r
 
-                iters.append((f"{ds_name}:{cfg_name}", _prepend(first, it)))
+                iters.append((src_tag, _prepend(first, it)))
+                source_docs_kept[src_tag] = 0
             except Exception:
                 continue
 
-        def _process_candidate(doc: str) -> None:
+        def _process_candidate(src_tag: str, doc: str) -> None:
             nonlocal docs_kept, docs_rejected, docs_dedup_rejected, docs_domain_capped
             nonlocal paragraphs_deduped, jw_kept, total_collected
             if filter_fn is not None and not filter_fn(doc):
@@ -489,13 +614,14 @@ def prepare_african_trilingual_corpus(
             splits[sp].extend(doc_b)
             total_collected += len(doc_b)
             docs_kept += 1
+            source_docs_kept[src_tag] = source_docs_kept.get(src_tag, 0) + 1
 
         if lang == "fr" and len(iters) >= 2:
             turn = 0
             active = list(iters)
             while total_collected < target_bytes and active:
                 idx = turn % len(active)
-                _, it = active[idx]
+                src_tag, it = active[idx]
                 assert it is not None
                 try:
                     doc = next(it)
@@ -503,15 +629,15 @@ def prepare_african_trilingual_corpus(
                     active.pop(idx)
                     continue
                 turn += 1
-                _process_candidate(doc)
+                _process_candidate(src_tag, doc)
         else:
-            for _, it in iters:
+            for src_tag, it in iters:
                 if total_collected >= target_bytes or it is None:
                     continue
                 for doc in it:
                     if total_collected >= target_bytes:
                         break
-                    _process_candidate(doc)
+                    _process_candidate(src_tag, doc)
 
         if total_collected == 0:
             raise RuntimeError(f"Aucune donnee propre collectee pour la langue '{lang}'")
@@ -523,22 +649,26 @@ def prepare_african_trilingual_corpus(
             "docs_dedup_rejected": docs_dedup_rejected,
             "docs_domain_capped": docs_domain_capped,
             "paragraphs_deduped": paragraphs_deduped,
+            "source_docs_kept": source_docs_kept,
         }
         return {sp: bytes(splits[sp]) for sp in ("train", "val", "test")}, lang_counts
 
     fr_splits, fr_counts = _collect_filtered_lang(
         "fr",
         int(target_fr_mb * 1024 * 1024),
-        [("wikimedia/wikipedia", "20231101.fr", False), ("HuggingFaceFW/fineweb-2", "fra_Latn", False)],
+        [
+            ("wikimedia/wikipedia", "20231101.fr", "text", 0),
+            ("HuggingFaceFW/fineweb-2", "fra_Latn", "text", 0),
+        ],
         filter_fn=None,
     )
     yo_splits, yo_counts = _collect_filtered_lang(
         "yo",
         int(target_yo_mb * 1024 * 1024),
         [
-            ("masakhane/masakhanews", "yor", True),
-            ("HuggingFaceFW/fineweb-2", "yor_Latn", False),
-            ("wikimedia/wikipedia", "20231101.yo", False),
+            ("masakhane/masakhanews", "yor", "headline_text", 0),
+            ("HuggingFaceFW/fineweb-2", "yor_Latn", "text", 0),
+            ("wikimedia/wikipedia", "20231101.yo", "text", 0),
         ],
         filter_fn=_is_clean_yoruba,
         enable_dedup=True,
@@ -550,21 +680,34 @@ def prepare_african_trilingual_corpus(
         "fon",
         int(target_fon_mb * 1024 * 1024),
         [
-            ("HuggingFaceFW/fineweb-2", "fon_Latn", False),
-            ("wikimedia/wikipedia", "20231101.fon", False),
+            ("HuggingFaceFW/fineweb-2", "fon_Latn", "text", 0),
+            ("wikimedia/wikipedia", "20231101.fon", "text", 0),
+            ("cis-lmu/Glot500", "fon_Latn", "text", 750),
+            ("FrancophonIA/Fon_French_Daily_Dialogues_Parallel_Data", "default", "fon_sentence", 600),
+            ("Shads229/french-fongbe-corpus", "default", "messages_assistant", 750),
         ],
         filter_fn=_is_clean_fongbe,
         enable_dedup=True,
         shingle_overlap_threshold=0.55,
-        max_jw_docs=200,
+        max_jw_docs=250,
         min_cleaned_len=100,
     )
 
     per_lang_splits = {"fr": fr_splits, "yo": yo_splits, "fon": fon_splits}
     per_lang_counts = {"fr": fr_counts, "yo": yo_counts, "fon": fon_counts}
-    train_weights = {"fr": 0.42, "yo": 0.38, "fon": 0.20}
+    unique_train_map = {k: len(per_lang_splits[k]["train"]) for k in ("fr", "yo", "fon")}
+    train_weights = compute_balanced_train_weights(
+        unique_train_map,
+        max_bytes_seen=int(max_bytes_seen),
+        sampling_alpha=float(sampling_alpha),
+        max_epochs_per_lang=float(max_epochs_per_lang),
+    )
+    expected_epochs = {
+        k: round((float(max_bytes_seen) * float(train_weights[k])) / float(max(1, unique_train_map[k])), 2)
+        for k in ("fr", "yo", "fon")
+    }
     target_train_total = int((target_fr_mb + target_yo_mb + target_fon_mb) * 0.90 * 1024 * 1024)
-    raw_train_total = sum(len(per_lang_splits[k]["train"]) for k in ("fr", "yo", "fon"))
+    raw_train_total = sum(unique_train_map.values())
     train_bytes = _interleave_language_blocks(
         {k: per_lang_splits[k]["train"] for k in ("fr", "yo", "fon")},
         train_weights,
@@ -590,10 +733,13 @@ def prepare_african_trilingual_corpus(
     (out / "test.bin").write_bytes(test_bytes)
 
     stats = {
-        "source": "african_trilingual_official (FR: wiki+fw2 | YO: masakhanews+fw2+wiki | FON: fw2+wiki)",
-        "dedup_version": "v0.6",
+        "source": "african_trilingual_official_v07 (FR: wiki+fw2 | YO: masakhanews+fw2+wiki | FON: fw2+wiki+glot500+ffr_daily+shads229)",
+        "dedup_version": "v0.7",
         "seed": seed,
+        "sampling_alpha": float(sampling_alpha),
+        "max_epochs_per_lang": float(max_epochs_per_lang),
         "train_weights": train_weights,
+        "expected_epochs": expected_epochs,
         "train_bytes": len(train_bytes),
         "val_bytes": len(val_bytes),
         "test_bytes": len(test_bytes),

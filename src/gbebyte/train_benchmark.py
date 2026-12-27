@@ -235,6 +235,10 @@ def _train_single_model(
     checkpoint_meta: dict[str, Any] | None = None,
     resume_checkpoint_path: Path | None = None,
     save_every_bytes: int = 0,
+    extra_val_loaders: dict[str, tuple[DataLoader, float]] | None = None,
+    best_checkpoint_path: Path | None = None,
+    eval_best_checkpoint: bool = False,
+    eval_points: int = 10,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
     val_bpt = float(val_bytes_per_token if val_bytes_per_token is not None else bytes_per_token)
     test_bpt = float(test_bytes_per_token if test_bytes_per_token is not None else bytes_per_token)
@@ -259,8 +263,12 @@ def _train_single_model(
     train_iter = iter(train_loader)
     t_start = time.perf_counter()
     bytes_seen = 0
-    eval_every = max(4, max_steps // 6)
+    eval_every = max(4, max_steps // max(1, int(eval_points)))
     next_save_bytes = int(save_every_bytes) if (save_every_bytes > 0 and save_checkpoint_path is not None) else None
+    best_val_score = float("inf")
+    best_val_step = 0
+    best_val_bytes_seen = 0
+    best_val_per_lang: dict[str, float] = {}
 
     for step in range(max_steps):
         model.train()
@@ -317,21 +325,91 @@ def _train_single_model(
                 val_m = _evaluate_bpe_split(model, val_loader, device, val_bpt, max_batches=25)
             else:
                 val_m = _evaluate_byte_split(model, val_loader, device, max_batches=25)
-            curves.append(
-                {
-                    "model": model_name,
-                    "step": step + 1,
-                    "bytes_seen": bytes_seen,
-                    "train_bpb": step_ce_nats / math.log(2.0) * (1.0 / bytes_per_token if arch_type == "bpe" else 1.0),
-                    "val_bpb": val_m["bpb"],
-                    "compression_ratio": val_m["compression_ratio"],
-                }
+            val_per_lang: dict[str, float] = {}
+            if extra_val_loaders:
+                for lk, (lv_loader, lv_bpt) in extra_val_loaders.items():
+                    if arch_type == "bpe":
+                        vm_l = _evaluate_bpe_split(model, lv_loader, device, lv_bpt, max_batches=20)
+                    else:
+                        vm_l = _evaluate_byte_split(model, lv_loader, device, max_batches=20)
+                    val_per_lang[lk] = float(vm_l["bpb"])
+            val_macro_bpb = float(np.mean(list(val_per_lang.values()))) if val_per_lang else float(val_m["bpb"])
+            is_best = bool(val_macro_bpb < best_val_score)
+            if is_best:
+                best_val_score = val_macro_bpb
+                best_val_step = step + 1
+                best_val_bytes_seen = bytes_seen
+                best_val_per_lang = dict(val_per_lang)
+                if best_checkpoint_path is not None:
+                    best_meta = dict(checkpoint_meta or {})
+                    best_meta["summary"] = {
+                        "model": model_name,
+                        "arch_type": arch_type,
+                        "step": best_val_step,
+                        "bytes_seen": best_val_bytes_seen,
+                        "prior_bytes_seen": prior_bytes_seen,
+                        "cumulative_bytes_seen": prior_bytes_seen + best_val_bytes_seen,
+                        "resumed_from": resumed_from,
+                        "best_val_bpb": round(best_val_score, 4),
+                        "val_per_lang": {k: round(v, 4) for k, v in best_val_per_lang.items()},
+                    }
+                    model.save_checkpoint(best_checkpoint_path, dtype=torch.float16, metadata=best_meta)
+
+            train_bpb_now = step_ce_nats / math.log(2.0) * (1.0 / bytes_per_token if arch_type == "bpe" else 1.0)
+            row: dict[str, Any] = {
+                "model": model_name,
+                "step": step + 1,
+                "bytes_seen": bytes_seen,
+                "train_bpb": train_bpb_now,
+                "val_bpb": val_m["bpb"],
+                "val_macro_bpb": val_macro_bpb,
+                "compression_ratio": val_m["compression_ratio"],
+                "is_best": int(is_best),
+            }
+            if extra_val_loaders:
+                for lk in ("fr", "yo", "fon"):
+                    row[f"val_{lk}_bpb"] = val_per_lang.get(lk, float("nan"))
+            curves.append(row)
+            lang_msg = (
+                f" | FR={val_per_lang.get('fr', float('nan')):.4f} YO={val_per_lang.get('yo', float('nan')):.4f} FON={val_per_lang.get('fon', float('nan')):.4f}"
+                if extra_val_loaders
+                else ""
+            )
+            print(
+                f"[{model_name}] step={step + 1}/{max_steps} bytes={bytes_seen} "
+                f"train={train_bpb_now:.4f} val_macro={val_macro_bpb:.4f}{lang_msg}{' *BEST*' if is_best else ''}",
+                flush=True,
             )
         if time_reached:
             break
 
     train_s = time.perf_counter() - t_start
     peak_vram = float(torch.cuda.max_memory_allocated(device) / (1024**2)) if device.type == "cuda" else 0.0
+
+    if save_checkpoint_path is not None:
+        last_meta = dict(checkpoint_meta or {})
+        last_meta["summary"] = {
+            "model": model_name,
+            "arch_type": arch_type,
+            "step": int(curves[-1]["step"]) if curves else max_steps,
+            "bytes_seen": bytes_seen,
+            "prior_bytes_seen": prior_bytes_seen,
+            "cumulative_bytes_seen": prior_bytes_seen + bytes_seen,
+            "resumed_from": resumed_from,
+            "best_val_bpb": round(best_val_score, 4) if math.isfinite(best_val_score) else None,
+            "best_val_step": best_val_step,
+            "best_val_bytes_seen": best_val_bytes_seen,
+            "evaluated_checkpoint": "last",
+        }
+        model.save_checkpoint(save_checkpoint_path, dtype=torch.float16, metadata=last_meta)
+
+    evaluated_checkpoint = "last"
+    if eval_best_checkpoint and best_checkpoint_path is not None and best_checkpoint_path.exists():
+        best_payload = _load_checkpoint_payload(best_checkpoint_path)
+        best_state = {k: (v.float() if v.is_floating_point() else v) for k, v in best_payload["state_dict"].items()}
+        model.load_state_dict(best_state, strict=True)
+        model.to(device)
+        evaluated_checkpoint = "best_val"
 
     prompts = gen_prompts if gen_prompts is not None else [("FR", "La recherche scientifique")]
     gen_chunks: list[str] = []
@@ -399,6 +477,10 @@ def _train_single_model(
         "peak_vram_mb": round(peak_vram, 1),
         "compression_ratio": round(test_m["compression_ratio"], 3),
         "val_bpb": round(curves[-1]["val_bpb"], 4),
+        "best_val_bpb": round(best_val_score, 4) if math.isfinite(best_val_score) else "nan",
+        "best_val_step": best_val_step,
+        "best_val_bytes_seen": best_val_bytes_seen,
+        "evaluated_checkpoint": evaluated_checkpoint,
         "test_bpb": round(final_test_bpb, 4),
     }
     if per_lang_bpbs:
@@ -419,7 +501,11 @@ def _train_single_model(
             "throughput_bytes_per_s": round(test_m["throughput_bytes_per_s"], 1),
         }
     )
-    if save_checkpoint_path is not None:
+    if evaluated_checkpoint == "best_val" and best_checkpoint_path is not None:
+        ckpt_meta = dict(checkpoint_meta or {})
+        ckpt_meta["summary"] = dict(summary)
+        model.save_checkpoint(best_checkpoint_path, dtype=torch.float16, metadata=ckpt_meta)
+    elif save_checkpoint_path is not None:
         ckpt_meta = dict(checkpoint_meta or {})
         ckpt_meta["summary"] = dict(summary)
         model.save_checkpoint(save_checkpoint_path, dtype=torch.float16, metadata=ckpt_meta)
@@ -548,6 +634,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 target_yo_mb=args.target_yo_mb,
                 target_fon_mb=args.target_fon_mb,
                 seed=args.seed,
+                max_bytes_seen=int(args.max_bytes_seen),
+                sampling_alpha=float(args.sampling_alpha),
+                max_epochs_per_lang=float(args.max_epochs_per_lang),
             )
         else:
             corpus_stats = prepare_french_corpus(
@@ -578,6 +667,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     byte_extra_tests: dict[str, tuple[DataLoader, float]] | None = None
+    byte_extra_vals: dict[str, tuple[DataLoader, float]] | None = None
     gen_prompts: list[tuple[str, str]] | None = None
     noise_fn = inject_multilingual_typo_noise if is_trilingual else inject_french_typo_noise
 
@@ -588,11 +678,16 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             ("FON", "Nǔkplɔ́nmɛ ɖò Benɛɛto"),
         ]
         byte_extra_tests = {}
+        byte_extra_vals = {}
         sample_parts: list[str] = []
         for lk in ("fr", "yo", "fon"):
             p_bin = data_dir / f"test_{lk}.bin"
             ls = _safe_seq_len_for_file(p_bin, seq_len, False)
             byte_extra_tests[lk] = (_make_loader(ByteChunkDataset(p_bin, seq_len=ls), batch_size, pin), 1.0)
+            v_bin = data_dir / f"val_{lk}.bin"
+            if v_bin.exists():
+                lsv = _safe_seq_len_for_file(v_bin, seq_len, False)
+                byte_extra_vals[lk] = (_make_loader(ByteChunkDataset(v_bin, seq_len=lsv), batch_size, pin), 1.0)
             raw_lk = p_bin.read_bytes()
             sample_parts.append(raw_lk[: min(len(raw_lk), 30_000)].decode("utf-8", errors="ignore"))
         test_sample_text = "\n\n".join(sample_parts)
@@ -633,9 +728,11 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 "test": round(bpt_test, 4),
             },
             "extra_tests": None,
+            "extra_vals": None,
         }
         if is_trilingual:
             extra_bpe: dict[str, tuple[DataLoader, float]] = {}
+            extra_bpe_val: dict[str, tuple[DataLoader, float]] = {}
             for lk in ("fr", "yo", "fon"):
                 l_npy = data_dir / f"test_{lk}_bpe_{tag}.npy"
                 l_ids, l_bytes = encode_bin_with_bpe(data_dir / f"test_{lk}.bin", tok, l_npy)
@@ -644,7 +741,17 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 l_seq = _safe_seq_len_for_file(l_npy, l_seq, True)
                 extra_bpe[lk] = (_make_loader(BPEChunkDataset(l_npy, seq_len=l_seq), batch_size, pin), bpt_l)
                 bundle["fertility"][f"test_{lk}"] = round(bpt_l, 4)
+
+                v_src = data_dir / f"val_{lk}.bin"
+                if v_src.exists():
+                    lv_npy = data_dir / f"val_{lk}_bpe_{tag}.npy"
+                    lv_ids, lv_bytes = encode_bin_with_bpe(v_src, tok, lv_npy)
+                    bpt_lv = float(lv_bytes) / float(max(1, len(lv_ids)))
+                    lv_seq = max(16, min(bpe_seq, int(round(seq_len / max(1.1, bpt_lv)))))
+                    lv_seq = _safe_seq_len_for_file(lv_npy, lv_seq, True)
+                    extra_bpe_val[lk] = (_make_loader(BPEChunkDataset(lv_npy, seq_len=lv_seq), batch_size, pin), bpt_lv)
             bundle["extra_tests"] = extra_bpe
+            bundle["extra_vals"] = extra_bpe_val or None
         return bundle
 
     if is_trilingual:
@@ -703,6 +810,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     m3a_seconds = 1.0
     save_ckpt_model = str(args.save_checkpoint_model).strip()
     ckpt_out_path = Path(args.checkpoint_path) if str(args.checkpoint_path).strip() else None
+    best_ckpt_out_path = Path(args.best_checkpoint_path) if str(args.best_checkpoint_path).strip() else None
     resume_ckpt_path = Path(args.resume_checkpoint) if str(args.resume_checkpoint).strip() else None
     resume_target_model = ""
     if resume_ckpt_path is not None:
@@ -738,6 +846,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             e_seq = int(b["bpe_seq"])
             tr_l, va_l, te_l = b["train_loader"], b["val_loader"], b["test_loader"]
             ex_tests = b["extra_tests"]
+            ex_vals = b["extra_vals"]
             cfg_vocab = tok.get_vocab_size()
             cfg_max_seq = max(2048, e_seq * 2)
             steps = max(8, int(round(max_bytes_seen / max(1.0, grad_accum * batch_size * e_seq * bpt))))
@@ -751,6 +860,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             e_seq = seq_len
             tr_l, va_l, te_l = byte_train_loader, byte_val_loader, byte_test_loader
             ex_tests = byte_extra_tests
+            ex_vals = byte_extra_vals
             cfg_vocab = 256
             cfg_max_seq = max(2048, seq_len * 2)
             steps = max(8, int(round(max_bytes_seen / float(grad_accum * batch_size * seq_len))))
@@ -771,6 +881,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             iso_params=iso_params,
         )
         should_save_ckpt = ckpt_out_path is not None and (save_ckpt_model == model_name)
+        should_save_best = best_ckpt_out_path is not None and (
+            save_ckpt_model == model_name or (not save_ckpt_model and len(run_plan) == 1)
+        )
         should_resume_ckpt = resume_ckpt_path is not None and (resume_target_model == model_name)
         summary, curves, gen_sample = _train_single_model(
             model_name=model_name,
@@ -790,12 +903,16 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             grad_accum=grad_accum,
             eval_seq_len=e_seq,
             extra_test_loaders=ex_tests,
+            extra_val_loaders=ex_vals,
             gen_prompts=gen_prompts,
             noise_fn=noise_fn,
             save_checkpoint_path=ckpt_out_path if should_save_ckpt else None,
             checkpoint_meta={"task": task, "source": corpus_stats.get("source"), "seed": args.seed},
             resume_checkpoint_path=resume_ckpt_path if should_resume_ckpt else None,
             save_every_bytes=int(args.save_every_bytes),
+            best_checkpoint_path=best_ckpt_out_path if should_save_best else None,
+            eval_best_checkpoint=bool(args.eval_best_checkpoint) and should_save_best,
+            eval_points=int(args.eval_points),
         )
         if bundle_key == tm_bundle_key:
             tm_ref_seconds = float(summary["train_seconds"])
@@ -847,8 +964,10 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 eval_seq_len=e_seq,
                 max_wall_seconds=m3a_seconds,
                 extra_test_loaders=b["extra_tests"],
+                extra_val_loaders=b["extra_vals"],
                 gen_prompts=gen_prompts,
                 noise_fn=noise_fn,
+                eval_points=int(args.eval_points),
             )
             results.append(tm_summary)
             all_curves.extend(tm_curves)
@@ -857,7 +976,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     total_seconds = round(time.perf_counter() - t_all, 2)
     meta = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "version": "0.6.0",
+        "version": "0.7.0",
         "task": task,
         "device": str(device),
         "gpu_name": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu",
@@ -879,11 +998,18 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "local_window_size": args.local_window,
         "boundary_dropout": args.boundary_dropout,
         "grad_checkpoint": bool(args.grad_checkpoint),
+        "sampling_alpha": float(args.sampling_alpha),
+        "max_epochs_per_lang": float(args.max_epochs_per_lang),
+        "eval_points": int(args.eval_points),
+        "eval_best_checkpoint": bool(args.eval_best_checkpoint),
         "models_selected": [r["model"] for r in results],
         "resume_checkpoint": str(resume_ckpt_path) if resume_ckpt_path is not None else "",
         "resume_model": resume_target_model,
         "save_every_bytes": int(args.save_every_bytes),
         "checkpoint_path": str(ckpt_out_path) if ckpt_out_path is not None and ckpt_out_path.exists() else "",
+        "best_checkpoint_path": (
+            str(best_ckpt_out_path) if best_ckpt_out_path is not None and best_ckpt_out_path.exists() else ""
+        ),
         "time_match_bpe": time_match_bpe,
         "max_bytes_seen_target": max_bytes_seen,
         "total_seconds": total_seconds,
@@ -904,7 +1030,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
     title_tag = "Trilingue Africain FR/YO/FON" if is_trilingual else "Francais sans tokeniseur"
     lines = [
-        f"# Rapport d'ablation GbeByte v0.6 ({title_tag} - pooling={args.pooling_mode}, d={d_model}, L={n_layers})",
+        f"# Rapport d'ablation GbeByte v0.7 ({title_tag} - pooling={args.pooling_mode}, d={d_model}, L={n_layers})",
         "",
         f"- Date : {meta['timestamp']} | Device : {meta['gpu_name']} | Duree : {total_seconds} s",
         f"- Corpus : {corpus_stats.get('source')} (Train: {corpus_stats.get('train_bytes')} octets, Val: {corpus_stats.get('val_bytes')}, Test: {corpus_stats.get('test_bytes')})",
@@ -957,7 +1083,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Benchmark ablation et reprise GbeByte v0.6 (50M, FR & Trilingue)")
+    p = argparse.ArgumentParser(description="Benchmark ablation et reprise equilibree GbeByte v0.7 (50M, FR & Trilingue)")
     p.add_argument("--task", type=str, default="french", choices=["french", "african_trilingual"])
     p.add_argument("--quick", action="store_true", help="Mode rapide CPU sur corpus synthetique")
     p.add_argument("--wiki-only", action="store_true", help="Desactive FineWeb-2 et utilise uniquement Wikipedia FR")
@@ -988,6 +1114,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--resume-checkpoint", type=str, default="", help="Chemin du checkpoint .pt a charger pour reprise")
     p.add_argument("--resume-model", type=str, default="", help="Nom exact du modele reprenant le checkpoint")
     p.add_argument("--save-every-bytes", type=int, default=0, help="Sauvegarde periodique FP16 tous les N octets (si > 0)")
+    p.add_argument("--sampling-alpha", type=float, default=0.5, help="Exposant de temperature sampling multilingue")
+    p.add_argument("--max-epochs-per-lang", type=float, default=3.5, help="Plafond strict d'epoques par langue sur Train")
+    p.add_argument("--best-checkpoint-path", type=str, default="", help="Chemin du checkpoint best_val.pt FP16")
+    p.add_argument("--eval-best-checkpoint", action="store_true", help="Evalue et genere depuis best_val.pt")
+    p.add_argument("--eval-points", type=int, default=10, help="Nombre de points de courbe de validation")
     p.add_argument("--iso-params", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--time-match-bpe", action="store_true", help="Ajoute un run M0_BPE a temps GPU egal a M3A")
     p.add_argument("--lr", type=float, default=4e-4)

@@ -513,7 +513,7 @@ class GbeByteSLM(nn.Module):
             for k, v in self.state_dict().items()
         }
         payload = {
-            "version": "0.6.0",
+            "version": "0.7.0",
             "config": asdict(self.config),
             "state_dict": state,
             "dtype": str(dtype).replace("torch.", ""),
