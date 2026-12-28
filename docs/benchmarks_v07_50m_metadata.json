@@ -1,0 +1,108 @@
+{
+  "timestamp": "2026-12-27 22:46:37",
+  "version": "0.7.0",
+  "task": "african_trilingual",
+  "device": "cuda",
+  "gpu_name": "Tesla T4",
+  "quick_mode": false,
+  "corpus": {
+    "source": "african_trilingual_official_v07 (FR: wiki+fw2 | YO: masakhanews+fw2+wiki | FON: fw2+wiki+glot500+ffr_daily+shads229)",
+    "dedup_version": "v0.7",
+    "seed": 2042,
+    "sampling_alpha": 0.5,
+    "max_epochs_per_lang": 3.5,
+    "train_weights": {
+      "fr": 0.505225,
+      "yo": 0.411561,
+      "fon": 0.083214
+    },
+    "expected_epochs": {
+      "fr": 1.42,
+      "yo": 1.74,
+      "fon": 3.5
+    },
+    "train_bytes": 169872247,
+    "val_bytes": 8269945,
+    "test_bytes": 8065132,
+    "docs_total": 32890,
+    "per_language": {
+      "fr": {
+        "docs_kept": 7965,
+        "docs_rejected": 0,
+        "docs_dedup_rejected": 0,
+        "docs_domain_capped": 0,
+        "paragraphs_deduped": 0,
+        "source_docs_kept": {
+          "wikimedia/wikipedia:20231101.fr": 3983,
+          "HuggingFaceFW/fineweb-2:fra_Latn": 3982
+        },
+        "train_bytes": 91403130,
+        "val_bytes": 4661007,
+        "test_bytes": 4612475
+      },
+      "yo": {
+        "docs_kept": 20677,
+        "docs_rejected": 2383,
+        "docs_dedup_rejected": 969,
+        "docs_domain_capped": 0,
+        "paragraphs_deduped": 10459,
+        "source_docs_kept": {
+          "masakhane/masakhanews:yor": 1428,
+          "HuggingFaceFW/fineweb-2:yor_Latn": 19249,
+          "wikimedia/wikipedia:20231101.yo": 0
+        },
+        "train_bytes": 60654145,
+        "val_bytes": 3306329,
+        "test_bytes": 3148920
+      },
+      "fon": {
+        "docs_kept": 4248,
+        "docs_rejected": 6,
+        "docs_dedup_rejected": 477,
+        "docs_domain_capped": 2593,
+        "paragraphs_deduped": 947,
+        "source_docs_kept": {
+          "HuggingFaceFW/fineweb-2:fon_Latn": 1107,
+          "wikimedia/wikipedia:20231101.fon": 461,
+          "cis-lmu/Glot500:fon_Latn": 832,
+          "FrancophonIA/Fon_French_Daily_Dialogues_Parallel_Data:default": 766,
+          "Shads229/french-fongbe-corpus:default": 1082
+        },
+        "train_bytes": 6086535,
+        "val_bytes": 299903,
+        "test_bytes": 300294
+      }
+    }
+  },
+  "bytes_per_bpe_token": 1.0,
+  "bpe_fertility": {},
+  "d_model": 640,
+  "n_layers": 8,
+  "n_heads": 10,
+  "d_ff": 1792,
+  "bpe_vocab": 16384,
+  "seq_len": 1024,
+  "batch_size": 4,
+  "grad_accum": 4,
+  "iso_params": true,
+  "pooling_mode": "gated",
+  "unpool_k": 4,
+  "local_window_size": 32,
+  "boundary_dropout": 0.15,
+  "grad_checkpoint": true,
+  "sampling_alpha": 0.5,
+  "max_epochs_per_lang": 3.5,
+  "eval_points": 10,
+  "eval_best_checkpoint": true,
+  "models_selected": [
+    "M3A_FaByte_Det"
+  ],
+  "resume_checkpoint": "/kaggle/input/datasets/cedbag/gbebyte-50m-m3a-fp16/gbebyte_50m_m3a_fp16.pt",
+  "resume_model": "M3A_FaByte_Det",
+  "save_every_bytes": 64000000,
+  "checkpoint_path": "/kaggle/working/gbebyte_50m_m3a_v7_last_fp16.pt",
+  "best_checkpoint_path": "/kaggle/working/gbebyte_50m_m3a_v7_best_fp16.pt",
+  "time_match_bpe": false,
+  "max_bytes_seen_target": 256000000,
+  "total_seconds": 6329.59
+}

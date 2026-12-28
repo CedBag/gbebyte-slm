@@ -2,7 +2,7 @@
 
 **Petit Modèle de Langage (SLM) Sans Tokeniseur fondé sur l'isomorphisme exact `1 Octet UTF-8 <-> 1 Du de Matrice-256`**
 
-> **Statut :** Prototype de recherche Phase 2A/2B+/2C avec résultats vérifiés sur GPU Kaggle Tesla T4 (`v0.1` à `v0.6`, jusqu'à **~50M paramètres** repris à **`384 Mo` cumulés** en Français + Yoruba + Fongbè, `FR 1,4641` / `YO 1,4462` BPB, checkpoint FP16 `94,4 Mio` inférable sur CPU à `50-80 octets/s` avec KV-cache hiérarchique).
+> **Statut :** Prototype de recherche Phase 2A/2B+/2C/2C+ avec résultats vérifiés sur GPU Kaggle Tesla T4 (`v0.1` à `v0.7`, jusqu'à **~50M paramètres** repris de manière équilibrée à **`320 Mo` cumulés** en Français + Yoruba + Fongbè, `FR 1,4288` / `YO 1,4358` / `FON 1,4436` / `Macro 1,4361` BPB, écart trilingue `0,0148` BPB sans surapprentissage, checkpoint FP16 `94,42 Mio` inférable sur CPU avec KV-cache hiérarchique).
 > Compagnon de [Matrice-256 / bokono](https://github.com/CedBag/matrice-256), construit au-dessus du package PyPI `bokono>=4.3.0` (`pip install bokono`).
 > *Origine du nom :* **Gbè** (premier Kpoli canonique `0000` et mot fongbè désignant la vie / la parole / le langage) + **Byte** (l'octet universel de 8 bits = 1 Du sur `16 x 16 = 256` états).
 
@@ -28,6 +28,29 @@ Cinq architectures sont évaluées à budget d'octets UTF-8 bruts comparables su
 3. `M2_Byte_Patch_Flat` : Architecture hiérarchique ~4x avec embedding octet standard et patching naïf sur espace.
 4. `M3A_FaByte_Det` (Version A) : `FaByteEmbedding` plein rang + `Conv1D` causale `k=4` + patching déterministe protégé par Kpoli gauche (`i not in {8..11}`).
 5. `M3B_FaByte_Learned` (Version B) : Même socle Fâ + routeur dynamique appris style H-Net avec perte de ratio et garde-fou Kpoli gauche.
+
+---
+
+## Résultats vérifiés Phase 2C+ (`v0.7` : Reprise équilibrée 50M à 320 Mo cumulés + Corpus Fongbè enrichi + `best_val.pt`)
+
+Reprise propre du checkpoint `v0.5` (`63 995 904` octets déjà vus) pour lire **`255 997 952` octets supplémentaires (`319 993 856` cumulés)** sur **Tesla T4** en **`6 329,59 s` (`1 h 45 min 30 s`, dont `29,67 s` d'overhead)**. Corpus trilingue officiel enrichi et dédupliqué (`32 890` documents : `FR 91,40 Mo`, `YO 60,65 Mo`, `FON 6,09 Mo` sur **5 sources ouvertes**, `+60,6 %` d'octets et `2,80x` plus de documents qu'en `v0.6`), échantillonnage par température (`sampling_alpha = 0.5`, plafond `max_epochs_per_lang = 3.5`, poids `FR 50,52 % / YO 41,16 % / FON 8,32 %`, époques attendues `1,42 / 1,74 / 3,50`), suivi `val_bpb` par langue et sauvegarde automatique **`best_val.pt`** (step `15 620`). Voir le [rapport brut v0.7](docs/benchmarks_v07_50m_kaggle.md), les [métadonnées JSON v0.7](docs/benchmarks_v07_50m_metadata.json), les [résultats CSV v0.7](docs/ablation_results_v07_50m.csv) et les [courbes d'entraînement v0.7](docs/training_curves_v07_50m.csv).
+
+| Version (`M3A_FaByte_Det 50M`) | Octets cumulés | `Val BPB` | `Macro BPB` | `FR BPB` | `YO BPB` | `FON BPB` | `ASCII BPB` | `Accent BPB` (`>=128`) | `Cont. BPB` (`10xx`) | Bruit 5 % BPB | Débit GPU (`octets/s`) | VRAM (Mo) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `v0.5` (référence `64 Mo`) | `63 995 904` | `1,5129` | `1,5573` | `1,6854` | `1,6661` | `1,3205*` | `1,8088` | `0,8533` | `0,4012` | `2,4498` | `51 668,7` | `1 468,1` |
+| `v0.6` (reprise `384 Mo`, fixe) | `383 989 760` | `1,5816` (`1,4839` min.) | `1,6117` | `1,4641` | `1,4462` | `1,9247` | `1,7809` | `0,9683` | `0,3830` | `2,7443` | **`60 103,5`** | **`1 459,4`** |
+| **`v0.7`** (reprise `320 Mo`, `best_val`) | **`319 993 856`** | **`1,3870`** | **`1,4361`** | **`1,4288`** | **`1,4358`** | **`1,4436`** | **`1,6198`** | **`0,7954`** | **`0,3547`** | **`2,4126`** | `58 880,1` | `1 471,3` |
+
+*\*En `v0.5`, le split Fongbè n'était pas encore dédupliqué (corpus plus petit et répétitif). Depuis `v0.6`/`v0.7`, le split est strictement dédupliqué et élargi à 5 sources ouvertes en `v0.7`.*
+
+![Ablation Trilingue 50M v0.7 BPB par langue](https://raw.githubusercontent.com/CedBag/gbebyte-slm/main/docs/figures/fig1_v07_50m_balanced_bpb.png)
+
+![Débit et fidélité UTF-8 50M v0.7](https://raw.githubusercontent.com/CedBag/gbebyte-slm/main/docs/figures/fig2_v07_50m_balanced_efficiency.png)
+
+**Principaux enseignements de Phase 2C+ (`v0.7`) :**
+- **Équilibre trilingue remarquable et courbe monotone sans surapprentissage :** `FR 1,4288`, `YO 1,4358`, `FON 1,4436` (écart max-min de **`0,0148` BPB**, soit ~`1,0 %`, contre `0,4785` en `v0.6`). Sur les `11` points de `training_curves_v07_50m.csv`, `val_bpb`, `val_macro_bpb` (`1,6022 -> 1,4137`) et chacune des trois langues descendent sans remontée jusqu'au step `15 620`.
+- **Records absolus sur les métriques clés :** `FON` récupère **`-0,4811` BPB** vs `v0.6`, `Macro` atteint **`1,4361` (`-0,1756` vs `v0.6`, `-0,1212` vs `v0.5`)**, `Accent >=128` passe sous `0,80` (**`0,7954`**) et les continuations UTF-8 `10xx` descendent à **`0,3547`**, avec `Bruit 5 %` amélioré à `2,4126`.
+- **Inférence locale CPU vérifiée :** `gbebyte_50m_m3a_v7_best_fp16.pt` (`94,42 Mio`) se charge en `0,98 s` sur CPU et génère du français, du yoruba et du fongbè avec **`0` erreur UTF-8 interne** sur les 6 prompts testés via le KV-cache hiérarchique (`20,2` à `58,8` octets/s).
 
 ---
 
